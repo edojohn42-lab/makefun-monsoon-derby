@@ -1,0 +1,457 @@
+// The match itself: phases (title, kickoff, play, goal, half-time, full-time),
+// the clock, the score, who scored and when, the stats, and the step that
+// advances everything by one fixed tick. The brain (ai.js) moves the players
+// nobody controls; this file owns the rules — goals, saves, resets, the
+// whistle — and the human's player when a keyboard is attached.
+
+import { CORAL, MATCH, PITCH, PLAYER, VALE } from './config.js';
+import { collectable, createBall, kickBall, placeBall, stepBall } from './ball.js';
+import { bestPassTarget, createSquads, homePosition, resetFormation, steer } from './players.js';
+import { executePass, executeShoot, executeThrough, thinkTeam } from './ai.js';
+
+export const PHASE_TITLE = 'title';
+export const PHASE_KICKOFF = 'kickoff';
+export const PHASE_PLAY = 'play';
+export const PHASE_GOAL = 'goal';
+export const PHASE_HALFTIME = 'halftime';
+export const PHASE_FULLTIME = 'fulltime';
+
+const CENTRE = { x: PITCH.x + PITCH.width / 2, y: PITCH.y + PITCH.height / 2 };
+const GOAL_Y = CENTRE.y;
+const CONFETTI_COLOURS = ['#f5edd8', '#e8503a', '#1f7a72', '#e9a13b', '#7fb4d8'];
+
+export function createWorld(rng, options = {}) {
+  const squads = createSquads();
+  const state = {
+    rng,
+    squads,
+    ball: null,
+    phase: PHASE_TITLE,
+    phaseTime: 0,
+    half: 1,
+    clock: 0, // seconds of play in the current half
+    halfSeconds: options.halfSeconds || MATCH.halfSeconds,
+    attackDir: [1, -1], // CORAL attacks right in the first half
+    score: [0, 0],
+    scorers: [], // { team, name, minute }
+    stats: { shots: [0, 0], passes: [0, 0], possession: [0, 0] },
+    active: null, // the human's current player (CORAL)
+    charge: { held: false, power: 0 },
+    excitement: 0.3, // the crowd's mood, 0..1 — render bounces, audio swells
+    confetti: [],
+    netRipple: 0, // seconds of net shiver left after a goal
+    lastScorer: null,
+    lastKicker: null, // player who last struck the ball (for scorer credit)
+    keeperHold: 0, // seconds the keeper has held the ball
+    switchTimer: 0,
+    time: 0, // total simulated seconds (drives idle animation phases)
+    autoplay: false, // staging/tests: the brain also plays CORAL
+    events: [],
+  };
+  state.ball = createBall();
+  resetToTitle(state);
+  return state;
+}
+
+/** Back to the title screen: teams lined up, ball on the centre spot. */
+export function resetToTitle(state) {
+  state.phase = PHASE_TITLE;
+  state.phaseTime = 0;
+  state.half = 1;
+  state.clock = 0;
+  state.attackDir = [1, -1];
+  state.score = [0, 0];
+  state.scorers = [];
+  state.stats = { shots: [0, 0], passes: [0, 0], possession: [0, 0] };
+  state.confetti = [];
+  state.excitement = 0.3;
+  state.lastScorer = null;
+  resetFormation(state.squads, state.attackDir);
+  placeBall(state.ball, CENTRE.x, CENTRE.y);
+  state.active = state.squads[CORAL][3];
+}
+
+/** Start a fresh match from the title or full-time screen. */
+export function startMatch(state) {
+  resetToTitle(state);
+  setupKickoff(state, CORAL);
+}
+
+/** Formation reset with `team` taking the kickoff. */
+export function setupKickoff(state, team) {
+  resetFormation(state.squads, state.attackDir);
+  placeBall(state.ball, CENTRE.x, CENTRE.y);
+  const taker = state.squads[team][3];
+  taker.x = CENTRE.x - state.attackDir[team] * 16;
+  taker.y = CENTRE.y;
+  taker.faceX = state.attackDir[team];
+  state.ball.owner = taker;
+  state.active = team === CORAL ? taker : nearestOutfield(state, CORAL, state.ball);
+  state.phase = PHASE_KICKOFF;
+  state.phaseTime = 0;
+  state.charge.held = false;
+  state.charge.power = 0;
+}
+
+function nearestOutfield(state, team, point) {
+  let best = null;
+  let bestDist = Infinity;
+  for (const p of state.squads[team]) {
+    if (p.role === 'GK') continue;
+    const d = Math.hypot(p.x - point.x, p.y - point.y);
+    if (d < bestDist) {
+      bestDist = d;
+      best = p;
+    }
+  }
+  return best;
+}
+
+/** Match-clock text, e.g. "63:12" — the two halves show as 0–45 and 45–90. */
+export function clockText(state) {
+  const shown = (state.half - 1) * MATCH.halfDisplayMinutes
+    + (state.clock / state.halfSeconds) * MATCH.halfDisplayMinutes;
+  const minutes = Math.floor(shown);
+  const seconds = Math.floor((shown - minutes) * 60);
+  return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+}
+
+export function matchMinute(state) {
+  const shown = (state.half - 1) * MATCH.halfDisplayMinutes
+    + (state.clock / state.halfSeconds) * MATCH.halfDisplayMinutes;
+  return Math.min(90, Math.floor(shown) + 1);
+}
+
+function spawnConfetti(state, goalSideX) {
+  for (let i = 0; i < 110; i += 1) {
+    state.confetti.push({
+      x: goalSideX + state.rng.range(-30, 30),
+      y: PITCH.y + state.rng.range(0, PITCH.height),
+      vx: state.rng.range(-30, 30),
+      vy: state.rng.range(-95, -25),
+      rot: state.rng.range(0, Math.PI * 2),
+      vr: state.rng.range(-6, 6),
+      colour: CONFETTI_COLOURS[state.rng.int(0, CONFETTI_COLOURS.length - 1)],
+      life: state.rng.range(1.4, 2.6),
+    });
+  }
+}
+
+function stepConfetti(state, dt) {
+  for (const bit of state.confetti) {
+    bit.x += bit.vx * dt;
+    bit.y += bit.vy * dt;
+    bit.vy += 130 * dt;
+    bit.vx *= 0.99;
+    bit.rot += bit.vr * dt;
+    bit.life -= dt;
+  }
+  state.confetti = state.confetti.filter((bit) => bit.life > 0);
+}
+
+function onGoal(state, scoringTeam) {
+  state.score[scoringTeam] += 1;
+  const scorer = state.lastKicker && state.lastKicker.team === scoringTeam
+    ? state.lastKicker
+    : nearestOutfield(state, scoringTeam, state.ball);
+  state.scorers.push({ team: scoringTeam, name: scorer.name, minute: matchMinute(state) });
+  state.lastScorer = { team: scoringTeam, name: scorer.name };
+  state.phase = PHASE_GOAL;
+  state.phaseTime = 0;
+  state.excitement = 1;
+  state.netRipple = 1.1;
+  const goalX = state.attackDir[scoringTeam] > 0 ? PITCH.x + PITCH.width : PITCH.x;
+  spawnConfetti(state, goalX);
+  for (const p of state.squads[scoringTeam]) p.celebrate = MATCH.goalSeconds;
+  state.events.push({ type: 'goal', team: scoringTeam, player: scorer });
+  // The ball dies in the net.
+  state.ball.vx *= 0.2;
+  state.ball.vy *= 0.2;
+}
+
+function endHalf(state) {
+  state.ball.owner = null;
+  if (state.half === 1) {
+    state.phase = PHASE_HALFTIME;
+    state.events.push({ type: 'whistle', count: 2 });
+  } else {
+    state.phase = PHASE_FULLTIME;
+    state.events.push({ type: 'whistle', count: 3 });
+    state.excitement = Math.max(state.excitement, 0.65);
+  }
+  state.phaseTime = 0;
+}
+
+/** The keeper, after holding the ball a moment, punts it to a midfielder. */
+function keeperDistribute(state, keeper) {
+  const mates = state.squads[keeper.team].filter((p) => p.role === 'MF');
+  const target = mates[state.rng.int(0, mates.length - 1)];
+  kickBall(state.ball, target.x + state.attackDir[keeper.team] * 60, target.y, 540, 0.62, keeper.team);
+  state.ball.intended = target;
+  keeper.kickTimer = 0.4;
+  state.keeperHold = 0;
+  state.events.push({ type: 'kick', team: keeper.team, player: keeper });
+}
+
+/** Try to give a free ball to a nearby player; a fast shot at a keeper is saved instead. */
+function tryCollect(state) {
+  const ball = state.ball;
+  if (ball.owner) return;
+  let best = null;
+  let bestDist = Infinity;
+  for (let team = 0; team < 2; team += 1) {
+    for (const p of state.squads[team]) {
+      if (p.kickTimer > 0) continue;
+      const reach = MATCH.collectRadius + (p.role === 'GK' ? 9 + (p.diving ? 11 : 0) : 0) + (ball.intended === p ? 11 : 0);
+      if (!collectable(ball, p, reach, p.role === 'GK' ? 60 : 14)) continue;
+      const d = Math.hypot(ball.x - p.x, ball.y - p.y);
+      if (d < bestDist) {
+        bestDist = d;
+        best = p;
+      }
+    }
+  }
+  if (!best) return;
+  const speed = Math.hypot(ball.vx, ball.vy);
+  if (best.role === 'GK' && speed > 300 && ball.lastTouch !== best.team && ball.z < 60) {
+    // The save: parried away toward the nearest touchline, up the field.
+    const up = best.y < GOAL_Y ? -170 : 170;
+    kickBall(ball, best.x + state.attackDir[best.team] * 300, best.y + up, 470, 0.38, best.team);
+    best.kickTimer = 0.5;
+    state.events.push({ type: 'save', team: best.team, player: best });
+    return;
+  }
+  ball.owner = best;
+  ball.intended = null;
+  if (best.role === 'GK') state.keeperHold = 0;
+  if (best.team === CORAL && !state.autoplay) state.active = best;
+}
+
+/** The human's player for one step: run, pass, thread it, or charge a shot. */
+function controlHuman(state, input, dt) {
+  const me = state.active;
+  if (!me) return;
+  const axis = input.axis();
+  const ball = state.ball;
+  const hasBall = ball.owner === me;
+
+  if (hasBall) {
+    // Shooting: hold to charge, release to strike toward the aim.
+    if (input.shootHeld()) {
+      state.charge.held = true;
+      state.charge.power = Math.min(1, state.charge.power + dt / 0.85);
+    } else if (state.charge.held) {
+      const aim = input.aim();
+      executeShoot(state, me, aim.x, aim.y, Math.max(0.18, state.charge.power), state.rng);
+      state.lastKicker = me;
+      state.charge.held = false;
+      state.charge.power = 0;
+      return;
+    }
+    if (input.passPressed()) {
+      const aim = input.aim();
+      let ax = aim.x - me.x;
+      let ay = aim.y - me.y;
+      if (Math.hypot(ax, ay) < 12) {
+        ax = me.faceX;
+        ay = me.faceY;
+      }
+      const len = Math.hypot(ax, ay) || 1;
+      const target = bestPassTarget(state.squads, me, ax / len, ay / len);
+      if (target) {
+        executePass(state, me, target);
+        state.lastKicker = me;
+        return;
+      }
+    }
+    if (input.throughPressed()) {
+      // Into the space ahead of the most advanced runner.
+      let runner = null;
+      let bestX = -Infinity;
+      for (const mate of state.squads[CORAL]) {
+        if (mate === me || mate.role === 'GK') continue;
+        const advance = mate.x * state.attackDir[CORAL];
+        if (advance > bestX) {
+          bestX = advance;
+          runner = mate;
+        }
+      }
+      if (runner) {
+        executeThrough(state, me, runner.x + state.attackDir[CORAL] * 115, runner.y);
+        state.lastKicker = me;
+        return;
+      }
+    }
+  } else {
+    state.charge.held = false;
+    state.charge.power = 0;
+  }
+
+  // Movement: steer toward a point a stride ahead in the asked direction.
+  const sprint = input.sprint();
+  if (axis.x !== 0 || axis.y !== 0) {
+    steer(me, me.x + axis.x * 60, me.y + axis.y * 60, 1, dt, sprint, hasBall ? 208 : 0);
+    me.faceX = axis.x !== 0 ? axis.x : me.faceX;
+    if (axis.y !== 0) me.faceY = axis.y;
+  } else {
+    steer(me, me.x, me.y, 0, dt, false);
+  }
+}
+
+/** Walk every player back toward their formation home (dead-ball phases). */
+function holdFormation(state, dt, pace) {
+  for (let team = 0; team < 2; team += 1) {
+    for (const p of state.squads[team]) {
+      if (state.ball.owner === p) {
+        steer(p, p.x, p.y, 0, dt, false);
+        continue;
+      }
+      const home = homePosition(p, state.attackDir[team]);
+      steer(p, home.x, home.y, pace, dt, false);
+    }
+  }
+}
+
+function stepPlay(state, input, dt) {
+  state.clock += dt;
+  const ball = state.ball;
+  if (ball.owner) state.stats.possession[ball.owner.team] += dt;
+
+  // Brains first (they may kick), then the human, then the ball.
+  thinkTeam(state, VALE, dt, state.rng, null);
+  if (state.autoplay) {
+    thinkTeam(state, CORAL, dt, state.rng, null);
+  } else {
+    thinkTeam(state, CORAL, dt, state.rng, state.active);
+    controlHuman(state, input, dt);
+  }
+
+  // Auto-switch the human to the Coral player nearest the ball when out of possession.
+  state.switchTimer -= dt;
+  if (!state.autoplay && state.switchTimer <= 0) {
+    state.switchTimer = 0.25;
+    if (!ball.owner || ball.owner.team !== CORAL) {
+      state.active = nearestOutfield(state, CORAL, ball);
+    } else {
+      state.active = ball.owner;
+    }
+  }
+
+  // A keeper holding the ball restarts play himself.
+  if (ball.owner && ball.owner.role === 'GK') {
+    state.keeperHold += dt;
+    if (state.keeperHold > 1.0) keeperDistribute(state, ball.owner);
+  } else {
+    state.keeperHold = 0;
+  }
+
+  const flags = stepBall(ball, dt);
+  if (flags & 2) {
+    // Crossed a goal line inside the mouth: over the line is a goal, even if
+    // the keeper's gloves are a step behind it. Whoever attacks that goal scores.
+    const rightGoal = ball.x > CENTRE.x;
+    const scoringTeam = (state.attackDir[CORAL] > 0) === rightGoal ? CORAL : VALE;
+    onGoal(state, scoringTeam);
+    return;
+  }
+  tryCollect(state);
+
+  // Crowd mood drifts toward how dangerous the ball's position feels.
+  const danger = 1 - Math.min(1, Math.abs(ball.x - CENTRE.x) / (PITCH.width / 2));
+  const target = 0.28 + danger * 0.3;
+  state.excitement += (target - state.excitement) * Math.min(1, dt * 0.7);
+
+  if (state.clock >= state.halfSeconds) endHalf(state);
+}
+
+/**
+ * Advance the match one fixed step. `input` is the input module's state (or
+ * null when staged). Returns the events this step produced (kicks, goals,
+ * whistles) for the audio module; the array is also cleared for next time.
+ */
+export function stepWorld(state, input, dt) {
+  state.events.length = 0;
+  state.time += dt;
+  state.phaseTime += dt;
+  if (state.netRipple > 0) state.netRipple -= dt;
+  stepConfetti(state, dt);
+
+  switch (state.phase) {
+    case PHASE_TITLE:
+      holdFormation(state, dt, 0.4);
+      if (input && input.confirmPressed()) {
+        startMatch(state);
+        state.events.push({ type: 'whistle', count: 1 });
+      }
+      break;
+    case PHASE_KICKOFF:
+      holdFormation(state, dt, 0.85);
+      if (state.phaseTime >= MATCH.kickoffSeconds) {
+        state.phase = PHASE_PLAY;
+        state.phaseTime = 0;
+      }
+      break;
+    case PHASE_PLAY:
+      if (input) stepPlay(state, input, dt);
+      break;
+    case PHASE_GOAL:
+      // Celebrate, then either kick off again or close the half.
+      for (const team of [CORAL, VALE]) {
+        for (const p of state.squads[team]) {
+          if (p.celebrate > 0) steer(p, p.x, p.y, 0, dt, false);
+          else {
+            const home = homePosition(p, state.attackDir[team]);
+            steer(p, home.x, home.y, 0.45, dt, false);
+          }
+        }
+      }
+      stepBall(state.ball, dt);
+      // The net catches the ball: it may bulge the netting, never leave the goal.
+      if (state.ball.x < PITCH.x - PITCH.goalDepth + 9) {
+        state.ball.x = PITCH.x - PITCH.goalDepth + 9;
+        state.ball.vx = 0;
+      }
+      if (state.ball.x > PITCH.x + PITCH.width + PITCH.goalDepth - 9) {
+        state.ball.x = PITCH.x + PITCH.width + PITCH.goalDepth - 9;
+        state.ball.vx = 0;
+      }
+      state.excitement = Math.max(0.55, state.excitement - dt * 0.12);
+      if (state.phaseTime >= MATCH.goalSeconds) {
+        if (state.clock >= state.halfSeconds) {
+          endHalf(state);
+        } else {
+          const conceded = state.lastScorer ? 1 - state.lastScorer.team : CORAL;
+          setupKickoff(state, conceded);
+        }
+      }
+      break;
+    case PHASE_HALFTIME:
+      holdFormation(state, dt, 0.4);
+      if (input && input.confirmPressed()) {
+        state.half = 2;
+        state.clock = 0;
+        state.attackDir = [-state.attackDir[0], -state.attackDir[1]];
+        setupKickoff(state, VALE);
+        state.events.push({ type: 'whistle', count: 1 });
+      }
+      break;
+    case PHASE_FULLTIME:
+      holdFormation(state, dt, 0.3);
+      if (input && input.confirmPressed()) {
+        startMatch(state);
+        state.events.push({ type: 'whistle', count: 1 });
+      }
+      break;
+    default:
+      break;
+  }
+
+  // Fold this step's happenings into the stats the full-time screen shows.
+  for (const event of state.events) {
+    if (event.type === 'pass') state.stats.passes[event.team] += 1;
+    if (event.type === 'shoot') state.stats.shots[event.team] += 1;
+    if (event.type === 'kick' && event.player && event.player.role === 'GK') state.lastKicker = event.player;
+    if ((event.type === 'pass' || event.type === 'shoot') && event.player) state.lastKicker = event.player;
+  }
+  return state.events;
+}
