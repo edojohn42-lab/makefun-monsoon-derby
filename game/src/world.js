@@ -4,7 +4,7 @@
 // nobody controls; this file owns the rules — goals, saves, resets, the
 // whistle — and the human's player when a keyboard is attached.
 
-import { CORAL, MATCH, PITCH, PLAYER, VALE } from './config.js';
+import { CLUBS, CORAL, MATCH, PITCH, VALE, clubAt, effectiveAI } from './config.js';
 import { collectable, createBall, kickBall, placeBall, stepBall } from './ball.js';
 import { bestPassTarget, createSquads, homePosition, resetFormation, steer } from './players.js';
 import { executePass, executeShoot, executeThrough, thinkTeam } from './ai.js';
@@ -18,23 +18,40 @@ export const PHASE_FULLTIME = 'fulltime';
 
 const CENTRE = { x: PITCH.x + PITCH.width / 2, y: PITCH.y + PITCH.height / 2 };
 const GOAL_Y = CENTRE.y;
-const CONFETTI_COLOURS = ['#f5edd8', '#e8503a', '#1f7a72', '#e9a13b', '#7fb4d8'];
 
 export function createWorld(rng, options = {}) {
-  const squads = createSquads();
+  const clubs = options.clubs ? [...options.clubs] : [CORAL, VALE];
+  const squads = createSquads(clubs);
   const state = {
     rng,
     squads,
+    clubs, // which CLUBS stand on side 0 (the player's) and side 1 (the CPU's)
+    cup: null, // an active cup run: { round, opponents, results, status }
+    goldenGoal: false, // a cup tie level at the whistle: next goal wins it
+    goldenGoalAt: 0,
     ball: null,
     phase: PHASE_TITLE,
     phaseTime: 0,
     half: 1,
     clock: 0, // seconds of play in the current half
     halfSeconds: options.halfSeconds || MATCH.halfSeconds,
-    attackDir: [1, -1], // CORAL attacks right in the first half
+    attackDir: [1, -1], // side 0 attacks right in the first half
     score: [0, 0],
     scorers: [], // { team, name, minute }
-    stats: { shots: [0, 0], passes: [0, 0], possession: [0, 0] },
+    stats: { shots: [0, 0], shotsOnTarget: [0, 0], passes: [0, 0], pressTurnovers: [0, 0], possession: [0, 0] },
+    // The broadcast layer's own state: choices made on the title screen
+    // and the tactics board, the commentator's current line, the pass
+    // streak the player card brags about, and the last shot struck (the
+    // renderer hangs its callout on it). None of it moves a player.
+    ui: {
+      difficulty: 'DERBY', mentality: 'BALANCED', tacticsOpen: false, muted: false,
+      // The title screen's choices: the player's club, the friendly
+      // opponent (a club index, or -1 for RANDOM), and the mode.
+      homeClub: clubs[CORAL], awayClub: clubs[VALE], mode: 'FRIENDLY',
+    },
+    commentary: { text: '', until: 0 },
+    kickStreak: { team: -1, count: 0 },
+    lastShot: null,
     active: null, // the human's current player (CORAL)
     charge: { held: false, power: 0 },
     excitement: 0.3, // the crowd's mood, 0..1 — render bounces, audio swells
@@ -62,7 +79,12 @@ export function resetToTitle(state) {
   state.attackDir = [1, -1];
   state.score = [0, 0];
   state.scorers = [];
-  state.stats = { shots: [0, 0], passes: [0, 0], possession: [0, 0] };
+  state.stats = { shots: [0, 0], shotsOnTarget: [0, 0], passes: [0, 0], pressTurnovers: [0, 0], possession: [0, 0] };
+  state.commentary = { text: '', until: 0 };
+  state.kickStreak = { team: -1, count: 0 };
+  state.lastShot = null;
+  state.goldenGoal = false;
+  state.ui.tacticsOpen = false;
   state.confetti = [];
   state.excitement = 0.3;
   state.lastScorer = null;
@@ -71,9 +93,65 @@ export function resetToTitle(state) {
   state.active = state.squads[CORAL][3];
 }
 
-/** Start a fresh match from the title or full-time screen. */
+/** Three opponents drawn for a cup run: distinct clubs, never the player's own. */
+function drawCupOpponents(state) {
+  const pool = CLUBS.map((club, i) => i).filter((i) => i !== state.ui.homeClub);
+  const drawn = [];
+  for (let k = 0; k < 3; k += 1) {
+    drawn.push(pool.splice(state.rng.int(0, pool.length - 1), 1)[0]);
+  }
+  return drawn;
+}
+
+/**
+ * Start a fresh match (or a fresh cup run) from the title screen, on
+ * the choices made there: the player's club, the mode, and — for a
+ * friendly — the chosen or randomly drawn opponent.
+ */
 export function startMatch(state) {
+  if (state.ui.mode === 'CUP') {
+    state.cup = { round: 0, opponents: drawCupOpponents(state), results: [], status: 'playing' };
+    state.clubs = [state.ui.homeClub, state.cup.opponents[0]];
+  } else {
+    state.cup = null;
+    let away = state.ui.awayClub;
+    if (away < 0) {
+      const pool = CLUBS.map((club, i) => i).filter((i) => i !== state.ui.homeClub);
+      away = pool[state.rng.int(0, pool.length - 1)];
+    }
+    if (away === state.ui.homeClub) away = (away + 1) % CLUBS.length;
+    state.clubs = [state.ui.homeClub, away];
+  }
+  beginMatch(state);
+}
+
+/**
+ * The ENTER key (or the button) on the full-time screen: in a cup run
+ * that the player survived, it starts the NEXT round's match against
+ * the next drawn club; anywhere else it starts afresh.
+ */
+export function confirmFulltime(state) {
+  if (state.cup && state.cup.status === 'advanced') {
+    state.cup.round += 1;
+    state.cup.status = 'playing';
+    state.clubs = [state.ui.homeClub, state.cup.opponents[state.cup.round]];
+    beginMatch(state);
+    return;
+  }
+  startMatch(state);
+}
+
+/** Put the pairing's squads on the pitch and kick a match off. */
+function beginMatch(state) {
+  state.squads = createSquads(state.clubs);
   resetToTitle(state);
+  // Each side's legs carry its club's pace — the CPU side's scaled by
+  // the difficulty chosen on the title screen.
+  for (let team = 0; team < 2; team += 1) {
+    const pace = effectiveAI(state, team).pace;
+    for (const p of state.squads[team]) p.paceMult = pace;
+  }
+  state.commentary = { text: 'And we are under way at Monsoon Park!', until: state.time + 4 };
   setupKickoff(state, CORAL);
 }
 
@@ -109,6 +187,7 @@ function nearestOutfield(state, team, point) {
 
 /** Match-clock text, e.g. "63:12" — the two halves show as 0–45 and 45–90. */
 export function clockText(state) {
+  if (state.goldenGoal) return '90:00'; // golden-goal time stands at the whistle it ignored
   const shown = (state.half - 1) * MATCH.halfDisplayMinutes
     + (state.clock / state.halfSeconds) * MATCH.halfDisplayMinutes;
   const minutes = Math.floor(shown);
@@ -123,6 +202,8 @@ export function matchMinute(state) {
 }
 
 function spawnConfetti(state, goalSideX) {
+  // The paper falls in both clubs' colours, whoever scored.
+  const colours = ['#f5edd8', clubAt(state, CORAL).kit, clubAt(state, VALE).kit, '#e9a13b', '#7fb4d8'];
   for (let i = 0; i < 110; i += 1) {
     state.confetti.push({
       x: goalSideX + state.rng.range(-30, 30),
@@ -131,7 +212,7 @@ function spawnConfetti(state, goalSideX) {
       vy: state.rng.range(-95, -25),
       rot: state.rng.range(0, Math.PI * 2),
       vr: state.rng.range(-6, 6),
-      colour: CONFETTI_COLOURS[state.rng.int(0, CONFETTI_COLOURS.length - 1)],
+      colour: colours[state.rng.int(0, colours.length - 1)],
       life: state.rng.range(1.4, 2.6),
     });
   }
@@ -151,6 +232,7 @@ function stepConfetti(state, dt) {
 
 function onGoal(state, scoringTeam) {
   state.score[scoringTeam] += 1;
+  state.stats.shotsOnTarget[scoringTeam] += 1; // a goal is a shot on target
   const scorer = state.lastKicker && state.lastKicker.team === scoringTeam
     ? state.lastKicker
     : nearestOutfield(state, scoringTeam, state.ball);
@@ -178,8 +260,28 @@ function endHalf(state) {
     state.phase = PHASE_FULLTIME;
     state.events.push({ type: 'whistle', count: 3 });
     state.excitement = Math.max(state.excitement, 0.65);
+    settleCup(state);
   }
   state.phaseTime = 0;
+}
+
+/**
+ * Record a finished cup match on the run's ladder: a win in the first
+ * two rounds advances the run, a win in the final crowns it, anything
+ * else ends it. (A cup match cannot finish level — golden goal sees
+ * to that; were one somehow level, it would count as not won.)
+ */
+function settleCup(state) {
+  const cup = state.cup;
+  if (!cup || cup.status !== 'playing') return;
+  const won = state.score[CORAL] > state.score[VALE];
+  cup.results.push({
+    round: cup.round, opp: state.clubs[VALE],
+    gf: state.score[CORAL], ga: state.score[VALE], won,
+  });
+  if (!won) cup.status = 'eliminated';
+  else if (cup.round >= 2) cup.status = 'champion';
+  else cup.status = 'advanced';
 }
 
 /** The keeper, after holding the ball a moment, punts it to a midfielder. */
@@ -215,6 +317,8 @@ function tryCollect(state) {
   const speed = Math.hypot(ball.vx, ball.vy);
   if (best.role === 'GK' && speed > 300 && ball.lastTouch !== best.team && ball.z < 60) {
     // The save: parried away toward the nearest touchline, up the field.
+    // The shot it stopped was on target — the telemetry counts it.
+    if (ball.lastTouch >= 0) state.stats.shotsOnTarget[ball.lastTouch] += 1;
     const up = best.y < GOAL_Y ? -170 : 170;
     kickBall(ball, best.x + state.attackDir[best.team] * 300, best.y + up, 470, 0.38, best.team);
     best.kickTimer = 0.5;
@@ -346,6 +450,14 @@ function stepPlay(state, input, dt) {
   }
 
   const flags = stepBall(ball, dt);
+  // Record the ball's true path for the ribbon trail (the renderer draws
+  // only the last half-second of it). A dribbled ball leaves no trail.
+  if (!ball.owner) {
+    ball.trail.push({ x: ball.x, y: ball.y, z: ball.z, at: state.time });
+    while (ball.trail.length && ball.trail[0].at < state.time - 1.2) ball.trail.shift();
+  } else if (ball.trail.length) {
+    ball.trail.length = 0;
+  }
   if (flags & 2) {
     // Crossed a goal line inside the mouth: over the line is a goal, even if
     // the keeper's gloves are a step behind it. Whoever attacks that goal scores.
@@ -361,7 +473,18 @@ function stepPlay(state, input, dt) {
   const target = 0.28 + danger * 0.3;
   state.excitement += (target - state.excitement) * Math.min(1, dt * 0.7);
 
-  if (state.clock >= state.halfSeconds) endHalf(state);
+  if (state.clock >= state.halfSeconds) {
+    if (state.half === 2 && state.cup && state.cup.status === 'playing'
+      && state.score[CORAL] === state.score[VALE] && !state.goldenGoal) {
+      // A cup tie level at the whistle is not over: golden goal — the
+      // clock stops being obeyed and the next strike wins the tie.
+      state.goldenGoal = true;
+      state.goldenGoalAt = state.time;
+      state.commentary = { text: 'GOLDEN GOAL — the next strike wins the tie!', until: state.time + 4.5 };
+    } else if (!state.goldenGoal) {
+      endHalf(state);
+    }
+  }
 }
 
 /**
@@ -431,6 +554,7 @@ export function stepWorld(state, input, dt) {
         state.half = 2;
         state.clock = 0;
         state.attackDir = [-state.attackDir[0], -state.attackDir[1]];
+        state.commentary = { text: 'Back under way for the second half at Monsoon Park!', until: state.time + 4 };
         setupKickoff(state, VALE);
         state.events.push({ type: 'whistle', count: 1 });
       }
@@ -438,7 +562,7 @@ export function stepWorld(state, input, dt) {
     case PHASE_FULLTIME:
       holdFormation(state, dt, 0.3);
       if (input && input.confirmPressed()) {
-        startMatch(state);
+        confirmFulltime(state);
         state.events.push({ type: 'whistle', count: 1 });
       }
       break;
@@ -446,10 +570,52 @@ export function stepWorld(state, input, dt) {
       break;
   }
 
-  // Fold this step's happenings into the stats the full-time screen shows.
+  // Fold this step's happenings into the stats the screens show, the
+  // pass streak, the commentator's line, and the last-shot marker the
+  // renderer hangs its callout on.
+  const say = (text, seconds) => {
+    state.commentary = { text, until: state.time + seconds };
+  };
   for (const event of state.events) {
-    if (event.type === 'pass') state.stats.passes[event.team] += 1;
-    if (event.type === 'shoot') state.stats.shots[event.team] += 1;
+    if (event.type === 'pass') {
+      state.stats.passes[event.team] += 1;
+      if (state.kickStreak.team === event.team) state.kickStreak.count += 1;
+      else state.kickStreak = { team: event.team, count: 1 };
+      if (state.kickStreak.count === 3) {
+        say(`${clubAt(state, event.team).name} are flowing — three passes strung together!`, 2.6);
+      } else if (state.kickStreak.count === 6) {
+        say(`${clubAt(state, event.team).name} are running the show — six passes in a row!`, 2.6);
+      }
+    }
+    if (event.type === 'shoot') {
+      state.stats.shots[event.team] += 1;
+      state.kickStreak = { team: -1, count: 0 };
+      state.lastShot = {
+        name: event.player ? event.player.name : '',
+        team: event.team,
+        power: event.power ?? 0.5,
+        x: event.player ? event.player.x : state.ball.x,
+        y: event.player ? event.player.y : state.ball.y,
+        until: state.time + 1.15,
+      };
+      if (event.player) {
+        say(event.power >= 0.6
+          ? `${event.player.name} bends a rising strike toward the corner!`
+          : `${event.player.name} lets fly!`, 2.6);
+      }
+    }
+    if (event.type === 'tackle') {
+      state.stats.pressTurnovers[event.team] += 1;
+      state.kickStreak = { team: -1, count: 0 };
+      if (event.player) say(`${event.player.name} wins it back for ${clubAt(state, event.team).name}!`, 2.4);
+    }
+    if (event.type === 'save' && event.player) {
+      say(`${event.player.name} flies across to make the save!`, 3);
+    }
+    if (event.type === 'goal') {
+      state.kickStreak = { team: -1, count: 0 };
+      say(`GOAL! ${event.player ? event.player.name : 'It'} scores for ${clubAt(state, event.team).name} — ${state.score[CORAL]}–${state.score[VALE]} at Monsoon Park!`, 5);
+    }
     if (event.type === 'kick' && event.player && event.player.role === 'GK') state.lastKicker = event.player;
     if ((event.type === 'pass' || event.type === 'shoot') && event.player) state.lastKicker = event.player;
   }

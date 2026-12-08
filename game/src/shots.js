@@ -5,9 +5,9 @@
 // frame is a match that was actually played to the whistle. The same seed
 // always stages the same frame.
 
-import { CORAL, PITCH, STEP } from './config.js';
+import { CORAL, PITCH, STEP, VALE } from './config.js';
 import { createRandom } from './random.js';
-import { PHASE_FULLTIME, PHASE_GOAL, PHASE_HALFTIME, PHASE_PLAY, startMatch, stepWorld } from './world.js';
+import { PHASE_FULLTIME, PHASE_GOAL, PHASE_HALFTIME, PHASE_PLAY, confirmFulltime, startMatch, stepWorld } from './world.js';
 
 const GOAL_Y = PITCH.y + PITCH.height / 2;
 const RIGHT_GOAL = PITCH.x + PITCH.width;
@@ -155,7 +155,33 @@ export function shotSummary(state) {
 export function stageShot(name, state, input) {
   const bot = createBot();
   input.setVirtual(bot);
+
+  if (name === 'title') {
+    // The world already sits on the title screen; let the sides settle
+    // onto their marks behind the card and freeze it as first seen.
+    runSteps(state, input, bot, 30);
+    return;
+  }
+
   startMatch(state);
+
+  if (name === 'tactics') {
+    // The brain plays both sides until the match has real telemetry to
+    // show — passes strung, shots struck — then the board opens, frozen.
+    state.autoplay = true;
+    let guard = 0;
+    while (guard < 60 * 300) {
+      resetEdges(bot);
+      if (state.phase === PHASE_HALFTIME) bot.confirmEdge = true;
+      stepWorld(state, input, STEP);
+      guard += 1;
+      if (state.phase === PHASE_PLAY && state.clock > 16
+        && state.stats.passes[CORAL] + state.stats.passes[VALE] >= 5) break;
+      if (state.phase === PHASE_FULLTIME) break;
+    }
+    state.ui.tacticsOpen = true;
+    return;
+  }
 
   if (name === 'goal') {
     // Play hard until Coral score, then sit inside the celebration. Prefer
@@ -210,7 +236,10 @@ export function stageShot(name, state, input) {
         && ball.intended && ball.intended.role === 'FW'
         && Math.sign(ball.vx) === state.attackDir[CORAL] && Math.abs(ball.vx) > 260
         && ball.x > PITCH.x + PITCH.width * 0.3 && ball.x < PITCH.x + PITCH.width * 0.72) {
-        runSteps(state, input, bot, 24);
+        // Freeze early (pass 5: 10 steps, was 24) — the ball is still
+        // travelling at pass speed with its lane ahead of it, instead of
+        // arriving and dying at the receiver's feet.
+        runSteps(state, input, bot, 10);
         frozen = true;
       }
       if (state.phase === PHASE_HALFTIME) break;
@@ -220,47 +249,146 @@ export function stageShot(name, state, input) {
   }
 
   if (name === 'fulltime') {
-    // The brain plays both sides to the whistle; the director only confirms
-    // the half-time restart.
+    // A whole CUP RUN with the brain on both sides: the frame is the
+    // final's full-time panel, the ladder filled in behind it. Attempts
+    // reseed until a run ends in a coronation — the frame the cup
+    // exists for; if none of them crowns the home side, the deepest
+    // run is replayed from its seed (every run is deterministic, so
+    // the replay lands on the very same frame).
+    state.ui.mode = 'CUP';
+    state.ui.homeClub = CORAL;
+    state.ui.difficulty = 'DERBY';
     state.autoplay = true;
-    let guard = 0;
-    while (state.phase !== PHASE_FULLTIME && guard < 60 * 600) {
-      resetEdges(bot);
-      if (state.phase === PHASE_HALFTIME) bot.confirmEdge = true;
-      stepWorld(state, input, STEP);
-      guard += 1;
+    const runAttempt = (seed) => {
+      state.rng = createRandom(seed);
+      state.time = 0; // a fresh world's clock too — the brain's weave reads it
+      startMatch(state);
+      let guard = 0;
+      while (guard < 60 * 1800) {
+        resetEdges(bot);
+        if (state.phase === PHASE_HALFTIME) bot.confirmEdge = true;
+        stepWorld(state, input, STEP);
+        guard += 1;
+        if (state.phase === PHASE_FULLTIME) {
+          if (state.cup && state.cup.status === 'advanced') {
+            confirmFulltime(state); // the next round's match
+            continue;
+          }
+          break;
+        }
+      }
+      runSteps(state, input, bot, 20);
+      if (!state.cup) return -1;
+      return (state.cup.status === 'champion' ? 100 : 0)
+        + state.cup.results.length * 10
+        + (state.cup.status === 'advanced' ? 5 : 0);
+    };
+    let bestSeed = 700;
+    let bestScore = -1;
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      const seed = 700 + attempt * 271;
+      const score = runAttempt(seed);
+      if (score > bestScore) {
+        bestScore = score;
+        bestSeed = seed;
+      }
+      if (state.cup && state.cup.status === 'champion') break;
     }
-    runSteps(state, input, bot, 20);
+    if (state.cup && state.cup.status !== 'champion' && bestSeed !== 700 + 5 * 271) {
+      runAttempt(bestSeed);
+    }
     return;
   }
 
-  // 'hero' (and any unknown name): a second-half attack, frozen with a
-  // rising shot in the air — hunted on the NEAR side of the pitch, where
-  // the tribune camera makes the figures largest. If two whole matches
-  // pass without a near-side finish, the last attempt takes a rising shot
-  // anywhere: the frame must be a rising shot either way.
-  const NEAR_Y = PITCH.y + PITCH.height * 0.56;
-  for (let attempt = 0; attempt < 3; attempt += 1) {
+  // 'hero' (and any unknown name): a second-half attack frozen at the
+  // reference frame's moment — the instant a charged strike has been
+  // loosed and is most of the way to goal. The hunt tracks each Coral
+  // shot from its release and freezes it MID-FLIGHT: the ball still
+  // clear of the goal mouth with its glowing ribbon stretched all the
+  // way back to the shooter's feet, the keeper already in the air
+  // toward it, and no other man standing in the strike. A strike fed
+  // by a fresh Coral pass is preferred — the director remembers the
+  // pass and leaves its dashed lane on the grass under the shot, the
+  // way the reference keeps the through ball's lane — and only the
+  // last attempt settles for an unfed strike rather than none.
+  for (let attempt = 0; attempt < 4; attempt += 1) {
     if (attempt > 0) {
       state.rng = createRandom(500 + attempt * 131);
       startMatch(state);
     }
-    const nearOnly = attempt < 2;
+    const needFeed = attempt < 2;
+    const strict = attempt < 3; // the last attempt relaxes the posing gates
     let guard = 0;
     let frozen = false;
-    while (guard < 60 * 420) {
-      runSteps(state, input, bot, 1, 1);
+    let lastShotSeen = null;
+    let feed = null; // a Coral pass in flight: {x, y, receiver, at}
+    let pendingFeed = null; // that pass, collected by its receiver
+    let shot = null; // the strike being tracked: {fromX, goalX, shooter}
+    while (guard < 60 * 420 && !frozen) {
+      runSteps(state, input, bot, 1, 1.25);
       guard += 1;
-      if (state.half === 2 && state.clock > 18 && state.phase === PHASE_PLAY) {
-        const ball = state.ball;
-        if (!ball.owner && ball.z > 17 && Math.sign(ball.vx) === state.attackDir[CORAL]
-          && Math.abs(ball.vx) > 180 && ball.lastTouch === CORAL
-          && (!nearOnly || ball.y > NEAR_Y)) {
-          // A few more steps put the ball clear of the shooter's cluster and
-          // higher on its arc — from the tribune that separation is the shot.
-          runSteps(state, input, bot, 8);
-          frozen = true;
-          break;
+      const ball = state.ball;
+      // Watch for a Coral pass that might feed a strike: remember
+      // where it was played from and who it was played to.
+      if (!ball.owner && ball.intended && ball.lastTouch === CORAL
+        && state.lastKicker && state.lastKicker.team === CORAL && state.lastKicker.role !== 'GK') {
+        feed = { x: state.lastKicker.x, y: state.lastKicker.y, receiver: ball.intended, at: state.time };
+      }
+      if (ball.owner && feed && ball.owner === feed.receiver) {
+        pendingFeed = feed;
+        feed = null;
+      }
+      // A fresh shot marker: start tracking a qualifying Coral strike.
+      if (state.lastShot && state.lastShot !== lastShotSeen) {
+        lastShotSeen = state.lastShot;
+        const ls = state.lastShot;
+        shot = null;
+        state.feedLane = null;
+        if (ls.team === CORAL && state.half === 2 && state.clock > 18 && state.phase === PHASE_PLAY
+          && ls.power >= 0.62) {
+          const shooter = state.squads[CORAL].find((q) => q.name === ls.name);
+          const dist = Math.abs(targetGoal(state) - ls.x);
+          if (shooter && dist >= 235) {
+            const fed = pendingFeed && pendingFeed.receiver === shooter
+              && state.time - pendingFeed.at <= 2.6;
+            if (!needFeed || fed) {
+              shot = { fromX: ls.x, goalX: targetGoal(state), shooter };
+              if (fed) {
+                state.feedLane = { x: pendingFeed.x, y: pendingFeed.y, name: shooter.name, team: CORAL };
+              }
+            }
+          }
+        }
+        pendingFeed = null;
+      }
+      if (shot) {
+        const keeper = state.squads[VALE][0];
+        const frac = (ball.x - shot.fromX) / (shot.goalX - shot.fromX);
+        if (ball.owner || ball.lastTouch !== CORAL || state.phase !== PHASE_PLAY || frac > 0.88) {
+          // Saved, blocked, gathered, scored, or flown past the
+          // freeze window: this strike will not pose. Hunt on.
+          shot = null;
+          state.feedLane = null;
+        } else if (frac >= 0.55 && keeper.diving && ball.z >= 8) {
+          // The moment itself — provided the ball is alone in its
+          // patch of grass AND the shooter stands clear of every
+          // other man: a striker swallowed by his marker (only a
+          // shoulder showing behind the defender) does not pose,
+          // however good the strike was.
+          let clear = true;
+          if (strict) {
+            for (let team = 0; team < 2 && clear; team += 1) {
+              for (const p of state.squads[team]) {
+                if (p === shot.shooter || p.role === 'GK') continue;
+                if (Math.hypot(p.x - ball.x, p.y - ball.y) < 34
+                  || Math.hypot(p.x - shot.shooter.x, p.y - shot.shooter.y) < 30) {
+                  clear = false;
+                  break;
+                }
+              }
+            }
+          }
+          if (clear) frozen = true;
         }
       }
       if (state.phase === PHASE_FULLTIME) break;

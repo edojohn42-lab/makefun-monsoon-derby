@@ -6,7 +6,7 @@
 // as shared actions, so the human's keys and the brain's choices strike the
 // ball exactly the same way.
 
-import { CORAL, MATCH, PITCH, PLAYER } from './config.js';
+import { CORAL, MATCH, PITCH, PLAYER, effectiveAI } from './config.js';
 import { kickBall } from './ball.js';
 import { bestPassTarget, homePosition, steer } from './players.js';
 
@@ -63,7 +63,16 @@ export function executeShoot(state, player, tx, ty, power, rng) {
   const loft = power > 0.42 ? (power - 0.42) * 1.45 : 0;
   kickBall(state.ball, tx, ay, speed, Math.min(loft, 0.8), player.team);
   player.kickTimer = 0.35;
-  state.events.push({ type: 'shoot', team: player.team, player });
+  state.events.push({ type: 'shoot', team: player.team, player, power });
+}
+
+/**
+ * How likely a won challenge is to poke the ball loose, per side: the
+ * side's resolved temperament (its club, scaled by difficulty for the
+ * CPU side and by the tactics-board mentality for the player's).
+ */
+function tackleChance(state, team) {
+  return effectiveAI(state, team).tackle;
 }
 
 /** Where a free ball will be in `t` seconds (for chasing an intercept). */
@@ -117,7 +126,10 @@ function controlCarrier(state, player, dt, rng) {
 
   player.think -= dt;
   if (player.think <= 0) {
-    player.think = rng.range(0.12, 0.22);
+    // Each side decides at its resolved tempo (the CPU side's comes
+    // from the chosen difficulty; the player's side at the base one).
+    const tempo = effectiveAI(state, player.team).think;
+    player.think = rng.range(tempo[0], tempo[1]);
     if (dGoal < 225 && rng.chance(0.55)) {
       // Struck at the far corner, away from the keeper — not at his chest.
       const keeper = state.squads[1 - player.team][0];
@@ -130,8 +142,10 @@ function controlCarrier(state, player, dt, rng) {
       const dirx = state.attackDir[player.team];
       const target = bestPassTarget(state.squads, player, dirx, 0.15) ;
       if (target && target !== player) {
-        // Occasionally thread it through instead of to feet.
-        if (rng.chance(0.3) && (target.role === 'FW')) {
+        // Thread it through instead of to feet — as often as this
+        // club's temperament says (a counter side lives on it, a
+        // patient side hardly ever risks it).
+        if (rng.chance(effectiveAI(state, player.team).through) && (target.role === 'FW')) {
           executeThrough(state, player, target.x + dirx * 95, target.y + rng.range(-24, 24));
         } else {
           executePass(state, player, target);
@@ -176,6 +190,11 @@ function controlOutfield(state, player, dt, rng) {
     return;
   }
 
+  // The side's resolved temperament for this step: how many hunt,
+  // how deep or high the rest hold their line.
+  const eff = effectiveAI(state, team);
+  const lineShift = state.attackDir[team] * eff.line * PITCH.width;
+
   if (!carrier) {
     // Loose ball: the two nearest go, everyone else keeps the shape.
     const ranked = mates.filter((m) => m.role !== 'GK').sort((a, b) => dist(a, ball) - dist(b, ball));
@@ -184,32 +203,41 @@ function controlOutfield(state, player, dt, rng) {
       const spot = ballAhead(ball, Math.min(0.5, dist(player, ball) / 300));
       steer(player, spot.x, spot.y, 1, dt, dist(player, ball) > 90 && player.stamina > 25);
     } else {
-      steer(player, home.x + (ball.x - home.x) * 0.2, home.y + (ball.y - home.y) * 0.12, 0.75, dt, false);
+      steer(player, home.x + lineShift * 0.5 + (ball.x - home.x) * 0.2, home.y + (ball.y - home.y) * 0.12, 0.75, dt, false);
     }
     return;
   }
 
-  // Defending: nearest presses, second screens the lane to goal, rest shift.
+  // Defending: the nearest men press — as many as the side's
+  // temperament sends (its club, sharpened by the player's mentality;
+  // under ALL-OUT a third joins whenever the ball is in the half the
+  // player's side attacks) — the next screens the lane to goal, and
+  // the rest shift with the ball along the side's defensive line: a
+  // deep-block club's shape sits toward its own goal, a high-line
+  // club's steps up the field.
   const foes = state.squads[team].filter((m) => m.role !== 'GK');
   const ranked = foes.sort((a, b) => dist(a, carrier) - dist(b, carrier));
   const rank = ranked.indexOf(player);
-  if (rank === 0) {
+  let pressers = eff.pressers;
+  if (team === CORAL && state.ui.mentality === 'ALLOUT'
+    && (ball.x - (PITCH.x + PITCH.width / 2)) * state.attackDir[team] > 0) pressers = 3;
+  if (rank < pressers) {
     player.pressing = true;
     steer(player, carrier.x, carrier.y, 1, dt, dist(player, carrier) > 80 && player.stamina > 20);
     if (dist(player, carrier) < PLAYER.tackleRange && player.tackleTimer <= 0) {
       player.tackleTimer = PLAYER.tackleCooldown;
-      if (rng.chance(0.36)) {
+      if (rng.chance(tackleChance(state, team))) {
         // Poked loose: the ball squirts away from the carrier's feet.
         const away = Math.atan2(carrier.y - player.y, carrier.x - player.x);
         kickBall(ball, carrier.x + Math.cos(away) * 60, carrier.y + Math.sin(away) * 60, 210, 0, team);
         state.events.push({ type: 'tackle', team, player });
       }
     }
-  } else if (rank === 1) {
+  } else if (rank === pressers) {
     const gx = ownGoalX(team, state);
     steer(player, (carrier.x + gx) / 2 + (carrier.x - gx) * 0.12, (carrier.y + GOAL_Y) / 2, 0.95, dt, false);
   } else {
-    steer(player, home.x + (ball.x - home.x) * 0.3, home.y + (ball.y - home.y) * 0.18, 0.8, dt, false);
+    steer(player, home.x + lineShift + (ball.x - home.x) * 0.3, home.y + (ball.y - home.y) * 0.18, 0.8, dt, false);
   }
 }
 

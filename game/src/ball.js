@@ -19,6 +19,7 @@ export function createBall() {
     intended: null, // the player a pass was aimed at (they get a head start collecting)
     lastTouch: -1, // team index that last kicked it
     lofted: false, // true while z is high enough to pass over feet
+    trail: [], // recent path points {x, y, z, at} — the world records them; the renderer ribbons them
   };
 }
 
@@ -32,6 +33,7 @@ export function placeBall(ball, x, y) {
   ball.owner = null;
   ball.intended = null;
   ball.lofted = false;
+  ball.trail = [];
 }
 
 /** Kick the ball from its spot toward (tx, ty) at `speed`, lifting it by `loft` (0 = ground, 1 = high). */

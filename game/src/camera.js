@@ -1,121 +1,110 @@
-// The tribune camera: a broadcast side view from the main stand. The world
-// still plays on its flat pitch coordinates; this file is the only place
-// that knows how those coordinates land on the screen — the pitch plane in
-// perspective, far touchline up-screen and smaller, near touchline at the
-// bottom edge — and the inverse mapping that turns a mouse point back into
-// the pitch point it hovers over, so aiming still points at the grass the
-// player is looking at.
+// The camera: the ground seen the way the reference broadcast sees it —
+// not from directly overhead, but from a seat in the stand, so the pitch
+// plane TILTS away from the viewer. Two things give the tilt away, and
+// both live here, in the one ground-plane warp that every element
+// touching the grass is projected through:
+//   * foreshortening — depth is squeezed, hardest at midfield, so a
+//     circle painted on the grass reads as a flat ellipse (its screen
+//     height ~0.39 of its width), and
+//   * the trapezoid — the far touchline is ~8% narrower on screen than
+//     the near one, the side edges leaning inward as they rise.
+// The rectangle itself is sized off the reference broadcast frame:
+// the near touchline spans ~89% of the frame's width and the ground
+// ~62% of its height, the proportions measured off that frame.
+// The men, the goal cages and the corner flags are NOT warped: they
+// stand upright in screen space from their warped ground points, the
+// way figures stand in the reference frame. A ball's height (z) stays
+// a plain screen-vertical lift off its warped ground point. The
+// inverse mapping turns a mouse point back into the pitch point it
+// hovers over, so aiming still points at the grass the player is
+// looking at.
 //
-// Over the base projection sits the broadcast framing: in live play the
-// whole picture eases a little toward the ball's end of the ground and
-// pushes in during the goal beat. That framing is a pure function of the
-// match state it is handed — ball position, phase, phase clock — never of
-// the wall clock. While a screenshot is staged the live framing gives way
-// to a composed one: a fixed framing per scene, chosen for the still, so a
-// staged frame is the same frame every time.
+// There is no pan and no zoom: the framing never moves, whole pitch in
+// view at all times, so a staged screenshot is the same frame every
+// time by construction.
 
 import { PITCH } from './config.js';
-import { PHASE_GOAL } from './world.js';
 
-/** Screen y of the far touchline (up-screen) and the near touchline (bottom edge). */
-export const FAR_Y = 344;
-export const NEAR_Y = 748;
-/** Screen x of the pitch corners: the far edge is narrower — the trapezoid of perspective. */
-const FAR_XL = 118;
-const FAR_XR = 1162;
-const NEAR_XL = 36;
-const NEAR_XR = 1244;
+/**
+ * The screen rectangle the pitch's NEAR edge spans (the goals reach
+ * past it). It sits with real margin on every side — room above for
+ * the stand to rise behind the far touchline, room at each end for
+ * the goal cages and a diving keeper to live wholly inside the frame.
+ * The far edge of the ground lands narrower than this rectangle: that
+ * narrowing is the trapezoid, applied by the warp below.
+ */
+export const PITCH_RECT = { x: 68, y: 176, w: 1144, h: 496 };
 
-/** The pivot the broadcast framing scales about, and its current values. */
+/** Kept for the modules that still ask: the framing is always identity now. */
 export const CAM_CX = 640;
 export const CAM_CY = 500;
+export const FAR_Y = PITCH_RECT.y;
+export const NEAR_Y = PITCH_RECT.y + PITCH_RECT.h;
 let view = { panX: 0, zoom: 1 };
-
-function lerp(a, b, t) {
-  return a + (b - a) * t;
-}
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
 }
 
-function smoothstep(a, b, v) {
-  const t = clamp((v - a) / (b - a), 0, 1);
-  return t * t * (3 - 2 * t);
+/**
+ * The tilt's sine warp: screen depth fraction as a function of pitch
+ * depth fraction. The identity at both touchlines, its slope dipping
+ * to 1 − TILT at midfield — depth there is squeezed to ~43% of its
+ * flat rate, which is what flattens the centre circle into its
+ * ellipse — and swelling toward the lines, so the ground still fills
+ * the same frame.
+ */
+const TILT = 0.57;
+export function warpV(v) {
+  return v + (TILT / (Math.PI * 2)) * Math.sin(Math.PI * 2 * v);
+}
+function warpVSlope(v) {
+  return 1 + TILT * Math.cos(Math.PI * 2 * v);
 }
 
-/** Projective squash along the pitch's depth: equal world steps shrink as they recede. */
-function squash(v) {
-  return v / (1.9 - 0.9 * v);
-}
-
-function unsquash(f) {
-  return (1.9 * f) / (1 + 0.9 * f);
+/** Screen width of the ground at the far touchline, as a fraction of the near. */
+const FAR_SCALE = 0.917;
+/** The ground's horizontal scale at a screen depth fraction (far → near). */
+function depthScale(mv) {
+  return FAR_SCALE + (1 - FAR_SCALE) * mv;
 }
 
 /**
- * World point -> screen point (base projection, before the broadcast
- * framing). `s` is the local scale (a far-side figure is drawn at ~0.58 of
- * a near-side one) and `f` the squashed depth 0..1, which the pitch
- * painter uses to lay the grass down in strips.
+ * World point -> screen point, through the ground warp. `s` is the
+ * ground's horizontal scale at that depth and `q` the local ground
+ * ratio (screen height per world unit over screen width per world
+ * unit) — the flatness of anything painted flat on the grass there.
+ * `f` stays the raw pitch-depth fraction.
  */
 export function project(wx, wy) {
   const u = (wx - PITCH.x) / PITCH.width;
   const v = (wy - PITCH.y) / PITCH.height;
-  const f = squash(v);
-  const x = lerp(lerp(FAR_XL, FAR_XR, u), lerp(NEAR_XL, NEAR_XR, u), f);
-  const y = FAR_Y + (NEAR_Y - FAR_Y) * f;
-  return { x, y, s: 0.58 + 0.62 * f, f };
+  const mv = warpV(v);
+  const s = depthScale(mv);
+  const cx = PITCH_RECT.x + PITCH_RECT.w / 2;
+  return {
+    x: cx + (u - 0.5) * PITCH_RECT.w * s,
+    y: PITCH_RECT.y + mv * PITCH_RECT.h,
+    s,
+    f: v,
+    q: (PITCH_RECT.h * warpVSlope(v) / PITCH.height) / (PITCH_RECT.w * s / PITCH.width),
+  };
 }
 
-/** The screen y and scale at a pitch-depth fraction v (0 = far line, 1 = near line). */
+/** The screen y and ground scale at a pitch-depth fraction v. */
 export function depthAt(v) {
-  const f = squash(v);
-  return { y: FAR_Y + (NEAR_Y - FAR_Y) * f, s: 0.58 + 0.62 * f, f };
+  const mv = warpV(v);
+  return { y: PITCH_RECT.y + mv * PITCH_RECT.h, s: depthScale(mv), f: v };
 }
 
-/**
- * The broadcast framing for a match state: the pan eases toward whichever
- * third the ball is working in (the ball's own motion is smooth, so the
- * framing is too), the lens breathes in a touch as the ball nears a goal,
- * and during the goal beat it pushes in on the goal the ball crossed,
- * settling back to rest by the whistle of the beat. At rest — kickoff,
- * title, a staged frame — this is the identity framing.
- */
-export function frameFor(state) {
-  const centreX = PITCH.x + PITCH.width / 2;
-  const tt = clamp((state.ball.x - centreX) / 340, -1, 1);
-  const ease = tt * (1 - 0.25 * Math.abs(tt));
-  let panX = -16 * ease;
-  let zoom = 1 + 0.012 * Math.abs(tt);
-  if (state.phase === PHASE_GOAL) {
-    const t = state.phaseTime;
-    const env = smoothstep(0, 0.6, t) * (1 - smoothstep(2.1, 3.0, t));
-    panX = panX * (1 - env) + -22 * Math.sign(state.ball.x - centreX || 1) * env;
-    zoom = 1 + 0.05 * env + 0.012 * Math.abs(tt);
-  }
-  return { panX, zoom };
+/** The broadcast framing of a state: identity, always — the frame is fixed. */
+export function frameFor() {
+  return { panX: 0, zoom: 1 };
 }
 
-/**
- * The composed framing of each staged screenshot: constants, not state —
- * the hero leaning in toward the goalmouth Coral are attacking (the left
- * goal in the second half the director stages) while keeping the whole
- * ground in frame, the goal frame tight on the right-hand goal the
- * staged goal goes in at, the build-up a touch wider so the through-ball
- * lane and the press around it both breathe, and full-time centred,
- * calm, barely pushed in over the result panel's shoulder.
- */
-const STAGED_FRAMING = {
-  hero: { panX: 44, zoom: 1.08 },
-  goal: { panX: -120, zoom: 1.13 },
-  buildup: { panX: 0, zoom: 0.97 },
-  fulltime: { panX: 0, zoom: 1.04 },
-};
-
-/** The fixed framing a staged scene is composed with (identity if unknown). */
-export function stagedFraming(name) {
-  return STAGED_FRAMING[name] || { panX: 0, zoom: 1 };
+/** The composed framing of a staged scene: identity, always. */
+export function stagedFraming() {
+  return { panX: 0, zoom: 1 };
 }
 
 /** Pin the framing the renderer is about to draw with (identity at rest). */
@@ -127,7 +116,7 @@ export function currentView() {
   return view;
 }
 
-/** Apply the broadcast framing to a base-projection screen point. */
+/** Apply the (identity) framing to a screen point. */
 export function applyView(x, y) {
   return {
     x: CAM_CX + view.panX + view.zoom * (x - CAM_CX),
@@ -135,14 +124,15 @@ export function applyView(x, y) {
   };
 }
 
-/** Screen point -> the world point under it (mouse aim, framing undone first). */
+/** Screen point -> the world point under it (mouse aim): the warp, inverted. */
 export function unproject(sx, sy) {
-  const bx = CAM_CX + (sx - CAM_CX - view.panX) / view.zoom;
-  const by = CAM_CY + (sy - CAM_CY) / view.zoom;
-  const f = clamp((by - FAR_Y) / (NEAR_Y - FAR_Y), 0, 1);
-  const v = unsquash(f);
-  const xl = lerp(FAR_XL, NEAR_XL, f);
-  const xr = lerp(FAR_XR, NEAR_XR, f);
-  const u = (bx - xl) / (xr - xl);
-  return { x: PITCH.x + u * PITCH.width, y: PITCH.y + v * PITCH.height };
+  const mv = clamp((sy - PITCH_RECT.y) / PITCH_RECT.h, 0, 1);
+  // Newton steps invert the sine warp; its slope stays within
+  // [0.43, 1.57], so a handful of iterations lands on the depth.
+  let v = mv;
+  for (let i = 0; i < 6; i += 1) v -= (warpV(v) - mv) / warpVSlope(v);
+  const s = depthScale(mv);
+  const cx = PITCH_RECT.x + PITCH_RECT.w / 2;
+  const u = clamp(0.5 + (sx - cx) / (PITCH_RECT.w * s), 0, 1);
+  return { x: PITCH.x + u * PITCH.width, y: PITCH.y + clamp(v, 0, 1) * PITCH.height };
 }

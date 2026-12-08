@@ -4,14 +4,18 @@
 // screenshot director) and this file turns that into motion, facing and
 // tired legs. Tackling and decisions live in ai.js and world.js.
 
-import { FORMATION, PITCH, PLAYER, TEAMS } from './config.js';
+import { CLUBS, FORMATION, PITCH, PLAYER } from './config.js';
 
 /**
- * Build both squads. `attackDir` is +1 for the team attacking the right-hand
- * goal this half, -1 for the other; homes are stored in absolute pitch
- * coordinates for the current half and rebuilt when the sides swap.
+ * Build both squads for a pairing: `clubs` is [homeClub, awayClub] —
+ * indices into CLUBS — and each man takes his name from his club's
+ * squad list and carries his club index with him, so the renderer can
+ * dress him without asking the world. `attackDir` is +1 for the team
+ * attacking the right-hand goal this half, -1 for the other; homes are
+ * stored in absolute pitch coordinates for the current half and
+ * rebuilt when the sides swap.
  */
-export function createSquads() {
+export function createSquads(clubs = [0, 1]) {
   const squads = [];
   for (let team = 0; team < 2; team += 1) {
     const players = [];
@@ -20,8 +24,9 @@ export function createSquads() {
       players.push({
         team,
         index,
+        club: clubs[team],
         role: spot.role,
-        name: TEAMS[team].names[index],
+        name: CLUBS[clubs[team]].names[index],
         homeFx: spot.x,
         homeFy: spot.y,
         x: 0,
@@ -33,6 +38,7 @@ export function createSquads() {
         radius: PLAYER.radius,
         stamina: PLAYER.staminaMax,
         speedFactor: 1, // set by stamina each step
+        paceMult: 1, // set from the club's pace (and difficulty for the CPU side) when a match begins
         sprinting: false,
         pressing: false, // marked by ai.js for the closest chaser (stamina cost)
         tackleTimer: 0,
@@ -88,7 +94,7 @@ export function steer(player, tx, ty, pace, dt, sprint, topSpeed = 0) {
   let wantY = 0;
   if (dist > 3 && pace > 0) {
     const base = topSpeed > 0 ? topSpeed : sprint ? PLAYER.sprintSpeed : PLAYER.walkSpeed;
-    const top = base * player.speedFactor;
+    const top = base * player.speedFactor * (player.paceMult || 1);
     const speed = Math.min(top * pace, (dist / dt) * 0.9 + 30);
     wantX = (dx / dist) * speed;
     wantY = (dy / dist) * speed;

@@ -8,6 +8,7 @@ export function createAudio() {
   let ctx = null;
   let crowdGain = null;
   let master = null;
+  let muted = false;
 
   function open() {
     if (ctx) {
@@ -18,7 +19,7 @@ export function createAudio() {
     if (!AC) return;
     ctx = new AC();
     master = ctx.createGain();
-    master.gain.value = 0.5;
+    master.gain.value = muted ? 0 : 0.5;
     master.connect(ctx.destination);
 
     // The crowd: two seconds of noise through a low-pass, looped forever.
@@ -87,6 +88,11 @@ export function createAudio() {
     /** Call from any user gesture; safe to call again. */
     unlock() {
       open();
+    },
+    /** The SFX toggle on the broadcast bar: silence (or restore) everything. */
+    setMuted(next) {
+      muted = next;
+      if (master) master.gain.value = muted ? 0 : 0.5;
     },
     /** Follow the crowd's mood each frame (0..1). */
     setExcitement(level) {

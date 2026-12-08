@@ -112,6 +112,14 @@ export function createInput(canvas) {
       if (virtual) return false;
       return anyDown(pressed, KEY.pause);
     },
+    /**
+     * Forget pending edge presses for these codes: the UI layer in
+     * main.js sometimes spends a key itself (Escape closing the tactics
+     * board must not also land as a pause press in the world).
+     */
+    dropKeys(codes) {
+      for (const code of codes) pressed.delete(code);
+    },
     aim() {
       if (virtual) return virtual.aim;
       return unproject(mouse.x, mouse.y);
