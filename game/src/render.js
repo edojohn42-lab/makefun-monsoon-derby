@@ -18,7 +18,7 @@
 // staged frame is the same frame every time.
 
 import { BALL, CHROME, CLUBS, CORAL, DIFFICULTIES, FORMATION_LABEL, MENTALITIES, PITCH, VALE, VIEW, clubAt } from './config.js';
-import { PHASE_FULLTIME, PHASE_GOAL, PHASE_HALFTIME, PHASE_KICKOFF, PHASE_PLAY, PHASE_TITLE, clockText, matchMinute } from './world.js';
+import { PHASE_FULLTIME, PHASE_GOAL, PHASE_HALFTIME, PHASE_KICKOFF, PHASE_PLAY, PHASE_TITLE, clockText, gustAt, matchMinute, winProbability } from './world.js';
 import { PITCH_RECT, project } from './camera.js';
 import { homePosition } from './players.js';
 import { createRandom } from './random.js';
@@ -1454,6 +1454,95 @@ function drawTopBar(ctx, state) {
     ctx.lineTo(L.sfxBtn.x + L.sfxBtn.w - 7, L.sfxBtn.y + 17);
     ctx.stroke();
   }
+  drawAdvisory(ctx, state);
+}
+
+/**
+ * The advisory stack under the context chip: the match's computed
+ * brain, printed small — expected goals accumulated from the strikes
+ * themselves, the live win odds, the momentum running between the
+ * sides, and the monsoon gust gauge with its arrow. Every number is
+ * read off the simulation's own state at this instant; nothing here
+ * is decoration, and every screen that prints one of these numbers
+ * prints the same one.
+ */
+function drawAdvisory(ctx, state) {
+  const x = 14;
+  const y = 62;
+  const w = 300;
+  const h = 84;
+  darkPanel(ctx, x, y, w, h);
+  const S = state.stats;
+  // Expected goals, from the strikes struck so far.
+  ctx.fillStyle = CHROME.amber;
+  ctx.font = '800 10px sans-serif';
+  ctx.fillText('xG', x + 14, y + 19);
+  ctx.fillStyle = '#f5edd8';
+  ctx.font = '800 12.5px sans-serif';
+  ctx.textAlign = 'right';
+  ctx.fillText(`${S.xg[CORAL].toFixed(2)} – ${S.xg[VALE].toFixed(2)}`, x + w - 14, y + 19);
+  // Live win odds (the draw keeps the rest).
+  const [wc, , wv] = winProbability(state);
+  ctx.fillStyle = CHROME.amber;
+  ctx.font = '800 10px sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText('WIN %', x + 14, y + 37);
+  ctx.fillStyle = '#f5edd8';
+  ctx.font = '800 12.5px sans-serif';
+  ctx.textAlign = 'right';
+  ctx.fillText(`${wc} – ${wv}`, x + w - 14, y + 37);
+  ctx.textAlign = 'left';
+  // Momentum: a centre-zero bar — CORAL pushes it right, VALE left.
+  ctx.fillStyle = CHROME.amber;
+  ctx.font = '800 10px sans-serif';
+  ctx.fillText('MOMENTUM', x + 14, y + 53);
+  const bx = x + 96;
+  const bw = w - 96 - 14;
+  const mid = bx + bw / 2;
+  ctx.fillStyle = 'rgba(245, 237, 216, 0.18)';
+  rr(ctx, bx, y + 46, bw, 7, 3);
+  ctx.fill();
+  const m = state.momentum / 100;
+  if (Math.abs(m) > 0.02) {
+    ctx.fillStyle = m > 0 ? clubAt(state, CORAL).kit : clubAt(state, VALE).kit;
+    const fw = Math.max(3, Math.abs(m) * (bw / 2));
+    rr(ctx, m > 0 ? mid : mid - fw, y + 46, fw, 7, 3);
+    ctx.fill();
+  }
+  ctx.fillStyle = 'rgba(245, 237, 216, 0.7)';
+  rr(ctx, mid - 1, y + 44, 2, 11, 1);
+  ctx.fill();
+  // The gust gauge: an arrow the way the wind blows (or is about to),
+  // and what it is doing in figures.
+  const gust = gustAt(state.time);
+  const gy = y + 72;
+  ctx.fillStyle = CHROME.amber;
+  ctx.font = '800 10px sans-serif';
+  ctx.fillText('GUST', x + 14, gy);
+  const ax = x + 62;
+  const ay = gy - 4;
+  const ah = 9; // arrow half-length
+  const hx = ax + gust.dirX * ah;
+  const hy = ay + gust.dirY * ah;
+  ctx.strokeStyle = gust.active ? '#7fd4ff' : 'rgba(245, 237, 216, 0.65)';
+  ctx.lineWidth = 2.2;
+  ctx.beginPath();
+  ctx.moveTo(ax - gust.dirX * ah, ay - gust.dirY * ah);
+  ctx.lineTo(hx, hy);
+  const ha = Math.atan2(gust.dirY, gust.dirX);
+  ctx.moveTo(hx, hy);
+  ctx.lineTo(hx + Math.cos(ha - 2.6) * 6, hy + Math.sin(ha - 2.6) * 6);
+  ctx.moveTo(hx, hy);
+  ctx.lineTo(hx + Math.cos(ha + 2.6) * 6, hy + Math.sin(ha + 2.6) * 6);
+  ctx.stroke();
+  ctx.fillStyle = '#f5edd8';
+  ctx.font = '800 11.5px sans-serif';
+  const label = gust.active
+    ? `BLOWING ${Math.round(gust.strength * 0.12)} KM/H`
+    : gust.incoming > 0
+      ? `IN ${Math.ceil(gust.incoming)}s — ${Math.round(gust.peak * 0.12)} KM/H`
+      : `CALM — NEXT IN ${Math.ceil(gust.untilNext)}s`;
+  ctx.fillText(label, x + 92, gy);
 }
 
 /** The bottom bar: the active man's card, the commentator, the legend. */
@@ -1676,7 +1765,13 @@ function drawFulltime(ctx, state) {
     ctx.fillStyle = CHROME.bronze;
     ctx.fillText('No goals — two blank sheets at the Park.', P.x + 28, P.y + 168);
   } else {
-    state.scorers.slice(0, cup ? 5 : 7).forEach((s, i) => {
+    // The list shows the first strikes; when the match outscored the
+    // room, the rest are counted out loud — never silently dropped —
+    // and the last of them is named, the same man the LAST GOAL chip
+    // across the pitch is pointing at.
+    const limit = cup ? 5 : 6;
+    const shown = state.scorers.slice(0, limit);
+    shown.forEach((s, i) => {
       const y = P.y + 168 + i * 17;
       ctx.fillStyle = clubAt(state, s.team).kitDark;
       ctx.fillText(`${s.name}  ${s.minute}'`, P.x + 28, y);
@@ -1685,6 +1780,14 @@ function drawFulltime(ctx, state) {
       ctx.fillText(clubAt(state, s.team).short, P.x + P.w - 28, y);
       ctx.textAlign = 'left';
     });
+    if (state.scorers.length > shown.length) {
+      const rest = state.scorers.length - shown.length;
+      const last = state.scorers[state.scorers.length - 1];
+      ctx.fillStyle = CHROME.bronze;
+      const marker = `+ ${rest} MORE GOAL${rest > 1 ? 'S' : ''} — THE LAST: ${last.name} ${last.minute}'`;
+      fitFont(ctx, marker, P.w - 56, '700', 11, 9);
+      ctx.fillText(marker, P.x + 28, P.y + 168 + shown.length * 17);
+    }
   }
 
   const [pa, pv] = possessionPct(state);
@@ -1693,9 +1796,9 @@ function drawFulltime(ctx, state) {
     // each, and the results already written into it.
     ctx.fillStyle = CHROME.ink;
     ctx.font = '800 12px sans-serif';
-    ctx.fillText('THE CUP LADDER', P.x + 28, P.y + 262);
+    ctx.fillText('THE CUP LADDER', P.x + 28, P.y + 270);
     for (let r = 0; r < 3; r += 1) {
-      const y = P.y + 282 + r * 21;
+      const y = P.y + 290 + r * 21;
       const res = cup.results.find((entry) => entry.round === r);
       ctx.fillStyle = 'rgba(140, 106, 47, 0.10)';
       rr(ctx, P.x + 28, y - 13, P.w - 56, 19, 5);
@@ -1718,55 +1821,60 @@ function drawFulltime(ctx, state) {
       }
       ctx.textAlign = 'left';
     }
-    // The match's numbers, one compact honest strip.
+    // The match's numbers, one compact honest strip — xG among them,
+    // accumulated from the strikes themselves.
     const strip = [
       ['POSSESSION', `${pa}%–${pv}%`],
       ['SHOTS', `${state.stats.shots[CORAL]}–${state.stats.shots[VALE]}`],
       ['ON TARGET', `${state.stats.shotsOnTarget[CORAL]}–${state.stats.shotsOnTarget[VALE]}`],
+      ['xG', `${state.stats.xg[CORAL].toFixed(2)}–${state.stats.xg[VALE].toFixed(2)}`],
       ['PASSES', `${state.stats.passes[CORAL]}–${state.stats.passes[VALE]}`],
     ];
     strip.forEach(([label, value], i) => {
-      const gx = P.x + 28 + i * 101;
+      const gx = P.x + 28 + i * 78;
       const yy = P.y + 356;
       ctx.fillStyle = 'rgba(140, 106, 47, 0.10)';
-      rr(ctx, gx, yy, 95, 44, 7);
+      rr(ctx, gx, yy, 72, 44, 7);
       ctx.fill();
       ctx.strokeStyle = 'rgba(140, 106, 47, 0.4)';
       ctx.lineWidth = 1;
-      rr(ctx, gx, yy, 95, 44, 7);
+      rr(ctx, gx, yy, 72, 44, 7);
       ctx.stroke();
       ctx.fillStyle = CHROME.bronze;
       ctx.font = '700 8.5px sans-serif';
-      centred(ctx, label, gx + 47, yy + 16);
+      centred(ctx, label, gx + 36, yy + 16);
       ctx.fillStyle = CHROME.ink;
-      ctx.font = '900 13.5px sans-serif';
-      centred(ctx, value, gx + 47, yy + 35);
+      ctx.font = '900 12.5px sans-serif';
+      centred(ctx, value, gx + 36, yy + 35);
     });
   } else {
-    // The stat grid: four honest counters, both sides side by side.
+    // The stat grid: six honest counters, both sides side by side —
+    // xG among them, accumulated from the strikes themselves.
     const grid = [
       ['POSSESSION', `${pa}% — ${pv}%`],
       ['SHOTS', `${state.stats.shots[CORAL]} — ${state.stats.shots[VALE]}`],
       ['ON TARGET', `${state.stats.shotsOnTarget[CORAL]} — ${state.stats.shotsOnTarget[VALE]}`],
+      ['EXPECTED GOALS (xG)', `${state.stats.xg[CORAL].toFixed(2)} — ${state.stats.xg[VALE].toFixed(2)}`],
       ['PASSES', `${state.stats.passes[CORAL]} — ${state.stats.passes[VALE]}`],
+      ['PRESS WINS', `${state.stats.pressTurnovers[CORAL]} — ${state.stats.pressTurnovers[VALE]}`],
     ];
     const gy = P.y + 288;
     grid.forEach(([label, value], i) => {
       const gx = P.x + 28 + (i % 2) * 204;
-      const yy = gy + Math.floor(i / 2) * 60;
+      const yy = gy + Math.floor(i / 2) * 40;
       ctx.fillStyle = 'rgba(140, 106, 47, 0.10)';
-      rr(ctx, gx, yy, 192, 54, 7);
+      rr(ctx, gx, yy, 192, 34, 7);
       ctx.fill();
       ctx.strokeStyle = 'rgba(140, 106, 47, 0.4)';
       ctx.lineWidth = 1;
-      rr(ctx, gx, yy, 192, 54, 7);
+      rr(ctx, gx, yy, 192, 34, 7);
       ctx.stroke();
       ctx.fillStyle = CHROME.bronze;
-      ctx.font = '700 10px sans-serif';
-      centred(ctx, label, gx + 96, yy + 19);
+      ctx.font = '700 9px sans-serif';
+      centred(ctx, label, gx + 96, yy + 13);
       ctx.fillStyle = CHROME.ink;
-      ctx.font = '900 17px sans-serif';
-      centred(ctx, value, gx + 96, yy + 42);
+      ctx.font = '900 14.5px sans-serif';
+      centred(ctx, value, gx + 96, yy + 29);
     });
   }
 
@@ -1930,7 +2038,7 @@ function drawTitle(ctx, state) {
   ctx.fillRect(tx + 4, 126, titleW - 8, 4);
   ctx.fillStyle = '#5a4632';
   ctx.font = 'italic 700 15.5px sans-serif';
-  centred(ctx, 'Pick your club, pick your fight — thread the pass, charge the rising shot, rule the rain.', VIEW.width / 2, 152);
+  centred(ctx, 'Pick your club, pick your fight — thread the pass, ride the monsoon gust, rule the rain.', VIEW.width / 2, 152);
 
   // Three how-to cards.
   const cards = [
@@ -1943,8 +2051,8 @@ function drawTitle(ctx, state) {
       lines: ['Your club presses to its own temperament;', 'sprinting drains legs — tired men slow.'],
     },
     {
-      n: '3', colour: '#20304f', kind: 'shot', title: 'CHARGED RISING SHOTS',
-      lines: ['Hold L / CLICK to charge, release to strike.', 'More charge: more pace, and more rise.'],
+      n: '3', colour: '#20304f', kind: 'shot', title: 'SHOTS & MONSOON GUSTS',
+      lines: ['Hold L / CLICK to charge, release to strike.', 'Gusts bend the ball — ride the GUST gauge.'],
     },
   ];
   cards.forEach((card, i) => {
@@ -2295,23 +2403,46 @@ function drawTactics(ctx, state) {
 
   ctx.strokeStyle = 'rgba(127, 168, 224, 0.3)';
   ctx.beginPath();
-  ctx.moveTo(px, P.y + 272);
-  ctx.lineTo(px + pw, P.y + 272);
+  ctx.moveTo(px, P.y + 278);
+  ctx.lineTo(px + pw, P.y + 278);
   ctx.stroke();
+  // The match brain, in compact lines: the same computed numbers the
+  // match chrome prints — xG from the strikes themselves, the live
+  // win odds, and which way the momentum is running.
+  ctx.fillStyle = CHROME.amber;
+  ctx.font = '900 12px sans-serif';
+  ctx.fillText('THE MATCH BRAIN — COUNTED LIVE', px, P.y + 297);
+  const [bwc, bwd, bwv] = winProbability(state);
+  const momLine = state.momentum > 3
+    ? `${clubAt(state, CORAL).name} +${Math.round(state.momentum)}`
+    : state.momentum < -3
+      ? `${clubAt(state, VALE).name} +${Math.round(-state.momentum)}`
+      : 'LEVEL — NO SIDE SURGING';
+  const brainLines = [
+    ['xG — EXPECTED GOALS', `${clubAt(state, CORAL).short} ${S.xg[CORAL].toFixed(2)}  ·  ${clubAt(state, VALE).short} ${S.xg[VALE].toFixed(2)}`],
+    ['WIN PROBABILITY', `${clubAt(state, CORAL).short} ${bwc}%  ·  DRAW ${bwd}%  ·  ${clubAt(state, VALE).short} ${bwv}%`],
+    ['MOMENTUM', momLine],
+  ];
+  brainLines.forEach(([label, value], i) => {
+    const y = P.y + 313 + i * 15;
+    ctx.fillStyle = CHROME.amber;
+    ctx.font = '800 9.5px sans-serif';
+    ctx.fillText(label, px, y);
+    ctx.fillStyle = 'rgba(245, 237, 216, 0.92)';
+    ctx.font = '700 11px sans-serif';
+    ctx.fillText(value, px + 158, y);
+  });
   ctx.fillStyle = CHROME.amber;
   ctx.font = '900 13px sans-serif';
-  ctx.fillText(`FORMATION SHAPE — ${FORMATION_LABEL}`, px, P.y + 296);
+  ctx.fillText(`FORMATION SHAPE — ${FORMATION_LABEL}`, px, P.y + 367);
   ctx.fillStyle = 'rgba(245, 237, 216, 0.88)';
-  ctx.font = '600 12.5px sans-serif';
+  ctx.font = '600 11.5px sans-serif';
   const shapeLines = [
-    '1  BACK TWO + KEEPER — the keeper sweeps his arc;',
-    '     the pair shift toward the ball, never apart.',
-    '2  MIDFIELD PAIR — one offers behind the ball,',
-    '     one threads the through ball into the space.',
-    '3  FRONT TWO — runs off the shoulder, near and far',
-    '     post, stretching the other side\u2019s back line.',
+    '1  BACK TWO + KEEPER — sweeps his arc; the pair shift as one.',
+    '2  MIDFIELD PAIR — one offers behind the ball, one threads it.',
+    '3  FRONT TWO — runs off the shoulder, stretching the back line.',
   ];
-  shapeLines.forEach((line, i) => ctx.fillText(line, px, P.y + 318 + i * 16));
+  shapeLines.forEach((line, i) => ctx.fillText(line, px, P.y + 385 + i * 12));
 
   ctx.fillStyle = CHROME.amber;
   ctx.font = '900 13px sans-serif';
@@ -2357,9 +2488,15 @@ function drawTactics(ctx, state) {
  * clock — so a staged frame's rain is the same rain every render,
  * and at contact-sheet size the whole scene still reads, instantly,
  * as a match being played through weather. This is the monsoon's
- * signature; without it the wet grass is only a rumour.
+ * signature; without it the wet grass is only a rumour. And the
+ * rain leans the way the gust blows: when a MONSOON GUST is up, the
+ * streaks slant with its vector and drift sideways with it — the
+ * same wind that is bending the ball, drawn for all to see.
  */
 function drawRain(ctx, state) {
+  const gust = gustAt(state.time);
+  const slantX = -6 + gust.x * 0.05;
+  const fall = gust.y * 0.03;
   ctx.save();
   ctx.lineCap = 'round';
   for (const layer of [
@@ -2370,10 +2507,11 @@ function drawRain(ctx, state) {
     ctx.lineWidth = layer.width;
     ctx.beginPath();
     for (let i = 0; i < layer.n; i += 1) {
-      const rx = ((i * 173.31 + layer.speed * 0.37) % 1340) - 30;
+      const drift = state.time * gust.x * 0.35;
+      const rx = (((i * 173.31 + layer.speed * 0.37 + drift) % 1340) + 1340) % 1340 - 30;
       const ry = 60 + ((i * 97.73 + state.time * layer.speed) % 648);
       ctx.moveTo(rx, ry);
-      ctx.lineTo(rx - 6, ry + layer.len + (i % 3) * 2);
+      ctx.lineTo(rx + slantX, ry + Math.max(4, layer.len + (i % 3) * 2 + fall));
     }
     ctx.stroke();
   }

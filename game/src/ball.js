@@ -18,6 +18,9 @@ export function createBall() {
     owner: null, // a player object while dribbled, else null
     intended: null, // the player a pass was aimed at (they get a head start collecting)
     lastTouch: -1, // team index that last kicked it
+    shot: null, // while a strike is in flight: { team, counted } — the world
+    // may credit that strike with exactly one shot on target (at its save
+    // or its goal), never more, and never for a ball nobody shot
     lofted: false, // true while z is high enough to pass over feet
     trail: [], // recent path points {x, y, z, at} — the world records them; the renderer ribbons them
   };
@@ -33,6 +36,7 @@ export function placeBall(ball, x, y) {
   ball.owner = null;
   ball.intended = null;
   ball.lofted = false;
+  ball.shot = null;
   ball.trail = [];
 }
 
@@ -47,6 +51,7 @@ export function kickBall(ball, tx, ty, speed, loft, team) {
   ball.owner = null;
   ball.intended = null;
   ball.lastTouch = team;
+  ball.shot = null; // any fresh kick ends the flight of the shot before it
   ball.lofted = ball.vz > 40;
 }
 

@@ -144,6 +144,11 @@ export function shotSummary(state) {
     score: [...state.score],
     ball: { x: Math.round(state.ball.x), y: Math.round(state.ball.y), z: Math.round(state.ball.z) },
     scorers: state.scorers.map((s) => `${s.name} ${s.minute}'`),
+    stats: {
+      shots: [...state.stats.shots],
+      onTarget: [...state.stats.shotsOnTarget],
+      xg: state.stats.xg.map((v) => Math.round(v * 100) / 100),
+    },
     excitement: Math.round(state.excitement * 100) / 100,
   };
 }

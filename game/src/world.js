@@ -38,7 +38,8 @@ export function createWorld(rng, options = {}) {
     attackDir: [1, -1], // side 0 attacks right in the first half
     score: [0, 0],
     scorers: [], // { team, name, minute }
-    stats: { shots: [0, 0], shotsOnTarget: [0, 0], passes: [0, 0], pressTurnovers: [0, 0], possession: [0, 0] },
+    stats: { shots: [0, 0], shotsOnTarget: [0, 0], passes: [0, 0], pressTurnovers: [0, 0], possession: [0, 0], xg: [0, 0] },
+    momentum: 0, // the swing of the match, -100 (VALE surging) .. 100 (CORAL surging)
     // The broadcast layer's own state: choices made on the title screen
     // and the tactics board, the commentator's current line, the pass
     // streak the player card brags about, and the last shot struck (the
@@ -79,7 +80,8 @@ export function resetToTitle(state) {
   state.attackDir = [1, -1];
   state.score = [0, 0];
   state.scorers = [];
-  state.stats = { shots: [0, 0], shotsOnTarget: [0, 0], passes: [0, 0], pressTurnovers: [0, 0], possession: [0, 0] };
+  state.stats = { shots: [0, 0], shotsOnTarget: [0, 0], passes: [0, 0], pressTurnovers: [0, 0], possession: [0, 0], xg: [0, 0] };
+  state.momentum = 0;
   state.commentary = { text: '', until: 0 };
   state.kickStreak = { team: -1, count: 0 };
   state.lastShot = null;
@@ -201,6 +203,106 @@ export function matchMinute(state) {
   return Math.min(90, Math.floor(shown) + 1);
 }
 
+function clampMomentum(v) {
+  return Math.max(-100, Math.min(100, v));
+}
+
+/**
+ * MONSOON GUST — the storm over Monsoon Park, on a fixed weather
+ * clock. Every 44 seconds the wind gathers: three seconds of warning
+ * (the gauge in the chrome shows the arrow and the countdown), then a
+ * five-second gust that genuinely bends a free ball, then calm again.
+ * A cycle's direction and peak strength are dealt by a fixed hash of
+ * the cycle number, so the weather is a pure function of the world's
+ * own clock — the same second of the same match always brings the
+ * same wind, and a staged frame's rain slants the same way on every
+ * render. One sentence for the title screen: monsoon gusts bend the
+ * ball — ride the arrow, or fight it.
+ */
+const GUST_PERIOD = 44;
+const GUST_WARN_AT = 35;
+const GUST_START = 38;
+const GUST_END = 43;
+
+function gustHash(n) {
+  const s = Math.sin(n * 127.1 + 311.7) * 43758.5453;
+  return s - Math.floor(s);
+}
+
+export function gustAt(time) {
+  const cycle = Math.floor(time / GUST_PERIOD);
+  const t = time - cycle * GUST_PERIOD;
+  const h1 = gustHash(cycle);
+  const h2 = gustHash(cycle + 977);
+  const peak = 140 + h1 * 100; // peak lateral push, px/s^2
+  const rawX = (h1 - 0.5) * 0.9;
+  const rawY = h2 < 0.5 ? -1 : 1; // the storm blows across the pitch
+  const len = Math.hypot(rawX, rawY) || 1;
+  const dirX = rawX / len;
+  const dirY = rawY / len;
+  let strength = 0;
+  if (t >= GUST_START && t < GUST_END) {
+    strength = peak * Math.sin((Math.PI * (t - GUST_START)) / (GUST_END - GUST_START));
+  }
+  return {
+    x: dirX * strength,
+    y: dirY * strength,
+    strength,
+    peak,
+    dirX,
+    dirY,
+    active: strength > 6,
+    incoming: t >= GUST_WARN_AT && t < GUST_START ? GUST_START - t : 0,
+    untilNext: t < GUST_START ? GUST_START - t : GUST_PERIOD - t + GUST_START,
+  };
+}
+
+function erfApprox(x) {
+  const s = x < 0 ? -1 : 1;
+  const ax = Math.abs(x);
+  const t = 1 / (1 + 0.3275911 * ax);
+  const y = 1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-ax * ax);
+  return s * y;
+}
+
+const normCdf = (z) => 0.5 * (1 + erfApprox(z / Math.SQRT2));
+
+/**
+ * Live win probability — [CORAL win, draw, VALE win] in percent —
+ * from the score, the clock, the two sides' accumulated xG and the
+ * momentum between them. Each side's scoring rate (its xG so far,
+ * shrunk toward the derby's ordinary 3.2 goals a side so the first
+ * minutes are not madness) is projected over the time left, with the
+ * surging side's rate nudged up; the final goal difference is then
+ * read off a normal curve. At the whistle the answer is the result
+ * itself. Pure arithmetic on the state — every screen that prints
+ * it prints the same number.
+ */
+export function winProbability(state) {
+  if (state.phase === PHASE_FULLTIME) {
+    if (state.score[CORAL] > state.score[VALE]) return [100, 0, 0];
+    if (state.score[CORAL] < state.score[VALE]) return [0, 0, 100];
+    return [0, 100, 0];
+  }
+  const total = state.halfSeconds * 2;
+  const played = (state.half - 1) * state.halfSeconds + Math.min(state.clock, state.halfSeconds);
+  const elapsed = Math.max(0.02, played / total);
+  let remain = Math.max(0, 1 - played / total);
+  if (state.goldenGoal) remain = Math.max(remain, 0.1);
+  const future = [CORAL, VALE].map((team) => {
+    const mom = 1 + ((team === CORAL ? state.momentum : -state.momentum) / 100) * 0.3;
+    const rate = ((state.stats.xg[team] + 1.12) / (elapsed + 0.35)) * mom;
+    return rate * remain;
+  });
+  const mu = state.score[CORAL] - state.score[VALE] + future[CORAL] - future[VALE];
+  const sigma = Math.sqrt(Math.max(0.3, future[CORAL] + future[VALE] + 0.3));
+  const pCoral = 1 - normCdf((0.5 - mu) / sigma);
+  const pVale = normCdf((-0.5 - mu) / sigma);
+  const c = Math.round(pCoral * 100);
+  const v = Math.round(pVale * 100);
+  return [c, Math.max(0, 100 - c - v), v];
+}
+
 function spawnConfetti(state, goalSideX) {
   // The paper falls in both clubs' colours, whoever scored.
   const colours = ['#f5edd8', clubAt(state, CORAL).kit, clubAt(state, VALE).kit, '#e9a13b', '#7fb4d8'];
@@ -232,7 +334,15 @@ function stepConfetti(state, dt) {
 
 function onGoal(state, scoringTeam) {
   state.score[scoringTeam] += 1;
-  state.stats.shotsOnTarget[scoringTeam] += 1; // a goal is a shot on target
+  // A goal is a shot on target — but only the strike itself earns the
+  // credit, and only once: a strike the keeper already turned away
+  // was counted at its save, and a ball poked or bundled in with no
+  // strike behind it was never a shot at all. (The old line credited
+  // every goal blindly, which is how ON TARGET outgrew SHOTS.)
+  if (state.ball.shot && state.ball.shot.team === scoringTeam && !state.ball.shot.counted) {
+    state.stats.shotsOnTarget[scoringTeam] += 1;
+    state.ball.shot.counted = true;
+  }
   const scorer = state.lastKicker && state.lastKicker.team === scoringTeam
     ? state.lastKicker
     : nearestOutfield(state, scoringTeam, state.ball);
@@ -317,8 +427,15 @@ function tryCollect(state) {
   const speed = Math.hypot(ball.vx, ball.vy);
   if (best.role === 'GK' && speed > 300 && ball.lastTouch !== best.team && ball.z < 60) {
     // The save: parried away toward the nearest touchline, up the field.
-    // The shot it stopped was on target — the telemetry counts it.
-    if (ball.lastTouch >= 0) state.stats.shotsOnTarget[ball.lastTouch] += 1;
+    // The strike it stopped was on target — if it was a strike at all.
+    // (The old line credited ANY fast ball that reached the gloves: a
+    // through ball, a long pass or the other keeper's punt running
+    // through all counted as shots on target nobody had shot. Now the
+    // credit belongs to the marked strike, and only once.)
+    if (ball.shot && ball.shot.team === ball.lastTouch && !ball.shot.counted) {
+      state.stats.shotsOnTarget[ball.shot.team] += 1;
+      ball.shot.counted = true;
+    }
     const up = best.y < GOAL_Y ? -170 : 170;
     kickBall(ball, best.x + state.attackDir[best.team] * 300, best.y + up, 470, 0.38, best.team);
     best.kickTimer = 0.5;
@@ -327,6 +444,7 @@ function tryCollect(state) {
   }
   ball.owner = best;
   ball.intended = null;
+  ball.shot = null; // gathered: the strike in flight, if any, is over
   if (best.role === 'GK') state.keeperHold = 0;
   if (best.team === CORAL && !state.autoplay) state.active = best;
 }
@@ -419,7 +537,11 @@ function holdFormation(state, dt, pace) {
 function stepPlay(state, input, dt) {
   state.clock += dt;
   const ball = state.ball;
-  if (ball.owner) state.stats.possession[ball.owner.team] += dt;
+  if (ball.owner) {
+    state.stats.possession[ball.owner.team] += dt;
+    // Holding the ball is its own slow momentum.
+    state.momentum = clampMomentum(state.momentum + (ball.owner.team === CORAL ? 1 : -1) * dt * 2.0);
+  }
 
   // Brains first (they may kick), then the human, then the ball.
   thinkTeam(state, VALE, dt, state.rng, null);
@@ -447,6 +569,20 @@ function stepPlay(state, input, dt) {
     if (state.keeperHold > 1.0) keeperDistribute(state, ball.owner);
   } else {
     state.keeperHold = 0;
+  }
+
+  // The monsoon gust: while a gust is up, a free ball is bent by it.
+  // A lofted ball, all sail, feels the whole push; a rolling ball,
+  // gripped by the wet grass, feels only a seventh of it — the gust
+  // is a marksman's problem, not a passer's. The brains and the
+  // human play under the same sky — nobody is exempt.
+  if (!ball.owner) {
+    const gust = gustAt(state.time);
+    if (gust.strength > 0) {
+      const bite = ball.z > 1 ? 1 : 0.15;
+      ball.vx += gust.x * bite * dt;
+      ball.vy += gust.y * bite * dt;
+    }
   }
 
   const flags = stepBall(ball, dt);
@@ -496,6 +632,8 @@ export function stepWorld(state, input, dt) {
   state.events.length = 0;
   state.time += dt;
   state.phaseTime += dt;
+  // Momentum is a mood, not a ratchet: left alone it settles to level.
+  state.momentum *= Math.exp(-dt / 18);
   if (state.netRipple > 0) state.netRipple -= dt;
   stepConfetti(state, dt);
 
@@ -589,6 +727,8 @@ export function stepWorld(state, input, dt) {
     }
     if (event.type === 'shoot') {
       state.stats.shots[event.team] += 1;
+      state.stats.xg[event.team] += event.xg || 0;
+      state.momentum += (event.team === CORAL ? 1 : -1) * 4;
       state.kickStreak = { team: -1, count: 0 };
       state.lastShot = {
         name: event.player ? event.player.name : '',
@@ -606,18 +746,22 @@ export function stepWorld(state, input, dt) {
     }
     if (event.type === 'tackle') {
       state.stats.pressTurnovers[event.team] += 1;
+      state.momentum += (event.team === CORAL ? 1 : -1) * 3;
       state.kickStreak = { team: -1, count: 0 };
       if (event.player) say(`${event.player.name} wins it back for ${clubAt(state, event.team).name}!`, 2.4);
     }
-    if (event.type === 'save' && event.player) {
-      say(`${event.player.name} flies across to make the save!`, 3);
+    if (event.type === 'save') {
+      state.momentum += (event.team === CORAL ? 1 : -1) * 6;
+      if (event.player) say(`${event.player.name} flies across to make the save!`, 3);
     }
     if (event.type === 'goal') {
+      state.momentum += (event.team === CORAL ? 1 : -1) * 22;
       state.kickStreak = { team: -1, count: 0 };
       say(`GOAL! ${event.player ? event.player.name : 'It'} scores for ${clubAt(state, event.team).name} — ${state.score[CORAL]}–${state.score[VALE]} at Monsoon Park!`, 5);
     }
     if (event.type === 'kick' && event.player && event.player.role === 'GK') state.lastKicker = event.player;
     if ((event.type === 'pass' || event.type === 'shoot') && event.player) state.lastKicker = event.player;
   }
+  state.momentum = clampMomentum(state.momentum);
   return state.events;
 }
