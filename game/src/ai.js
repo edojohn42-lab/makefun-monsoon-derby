@@ -10,6 +10,30 @@ import { CORAL, MATCH, PITCH, PLAYER, effectiveAI } from './config.js';
 import { kickBall } from './ball.js';
 import { bestPassTarget, homePosition, steer } from './players.js';
 
+/** A shot at (tx, ty): the harder it is charged, the faster and higher it rises. */
+export function executeShoot(state, player, tx, ty, power, rng) {
+  const spread = (1 - power) * 14 + 4;
+  const ay = ty + rng.range(-spread, spread);
+  const speed = 440 + power * 360;
+  const loft = power > 0.42 ? (power - 0.42) * 1.45 : 0;
+  kickBall(state.ball, tx, ay, speed, Math.min(loft, 0.8), player.team);
+  player.kickTimer = 0.35;
+  // The strike is in flight, and it is marked as one: the world may
+  // credit it with a shot on target exactly once (see world.js).
+  state.ball.shot = { team: player.team, counted: false, bent: 0 };
+  // Its xG, from the shooter's own feet: how far the goal is, and how
+  // wide the mouth looms from there.
+  const gx = goalX(player.team, state);
+  const dx = gx - player.x;
+  const distGoal = Math.hypot(dx, GOAL_Y - player.y);
+  const toPost = (py) => Math.atan2(py - player.y, dx);
+  const mouthAngle = Math.abs(
+    toPost(GOAL_Y + PITCH.goalHeight / 2) - toPost(GOAL_Y - PITCH.goalHeight / 2),
+  );
+  const xg = shotXG(distGoal, mouthAngle);
+  state.events.push({ type: 'shoot', team: player.team, player, power, xg });
+}
+
 const GOAL_Y = PITCH.y + PITCH.height / 2;
 
 function goalX(team, state) {
@@ -65,30 +89,6 @@ export function executeThrough(state, player, tx, ty) {
 export function shotXG(distance, angle) {
   const p = (angle / (angle + 0.62)) * Math.exp(-Math.max(0, distance - 110) / 230);
   return Math.min(0.93, Math.max(0.01, p));
-}
-
-/** A shot at (tx, ty): the harder it is charged, the faster and higher it rises. */
-export function executeShoot(state, player, tx, ty, power, rng) {
-  const spread = (1 - power) * 14 + 4;
-  const ay = ty + rng.range(-spread, spread);
-  const speed = 440 + power * 360;
-  const loft = power > 0.42 ? (power - 0.42) * 1.45 : 0;
-  kickBall(state.ball, tx, ay, speed, Math.min(loft, 0.8), player.team);
-  player.kickTimer = 0.35;
-  // The strike is in flight, and it is marked as one: the world may
-  // credit it with a shot on target exactly once (see world.js).
-  state.ball.shot = { team: player.team, counted: false, bent: 0 };
-  // Its xG, from the shooter's own feet: how far the goal is, and how
-  // wide the mouth looms from there.
-  const gx = goalX(player.team, state);
-  const dx = gx - player.x;
-  const distGoal = Math.hypot(dx, GOAL_Y - player.y);
-  const toPost = (py) => Math.atan2(py - player.y, dx);
-  const mouthAngle = Math.abs(
-    toPost(GOAL_Y + PITCH.goalHeight / 2) - toPost(GOAL_Y - PITCH.goalHeight / 2),
-  );
-  const xg = shotXG(distGoal, mouthAngle);
-  state.events.push({ type: 'shoot', team: player.team, player, power, xg });
 }
 
 /**

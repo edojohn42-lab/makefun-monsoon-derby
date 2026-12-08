@@ -9,6 +9,102 @@ import { collectable, createBall, kickBall, placeBall, stepBall } from './ball.j
 import { bestPassTarget, createSquads, homePosition, resetFormation, steer } from './players.js';
 import { executePass, executeShoot, executeThrough, thinkTeam } from './ai.js';
 
+/**
+ * MONSOON GUST — the storm over Monsoon Park, on a fixed weather
+ * clock. Every 44 seconds the wind gathers: three seconds of warning
+ * (the gauge in the chrome shows the arrow and the countdown), then a
+ * five-second gust that genuinely bends a free ball, then calm again.
+ * A cycle's direction and peak strength are dealt by a fixed hash of
+ * the cycle number, so the weather is a pure function of the world's
+ * own clock — the same second of the same match always brings the
+ * same wind, and a staged frame's rain slants the same way on every
+ * render. One sentence for the title screen: monsoon gusts bend the
+ * ball — ride the arrow, or fight it.
+ */
+export function gustAt(time) {
+  const cycle = Math.floor(time / GUST_PERIOD);
+  const t = time - cycle * GUST_PERIOD;
+  const h1 = gustHash(cycle);
+  const h2 = gustHash(cycle + 977);
+  const peak = 140 + h1 * 100; // peak lateral push, px/s^2
+  const rawX = (h1 - 0.5) * 0.9;
+  const rawY = h2 < 0.5 ? -1 : 1; // the storm blows across the pitch
+  const len = Math.hypot(rawX, rawY) || 1;
+  const dirX = rawX / len;
+  const dirY = rawY / len;
+  let strength = 0;
+  if (t >= GUST_START && t < GUST_END) {
+    strength = peak * Math.sin((Math.PI * (t - GUST_START)) / (GUST_END - GUST_START));
+  }
+  return {
+    x: dirX * strength,
+    y: dirY * strength,
+    strength,
+    peak,
+    dirX,
+    dirY,
+    active: strength > 6,
+    incoming: t >= GUST_WARN_AT && t < GUST_START ? GUST_START - t : 0,
+    untilNext: t < GUST_START ? GUST_START - t : GUST_PERIOD - t + GUST_START,
+  };
+}
+
+function gustHash(n) {
+  const s = Math.sin(n * 127.1 + 311.7) * 43758.5453;
+  return s - Math.floor(s);
+}
+
+const GUST_PERIOD = 44;
+const GUST_WARN_AT = 35;
+const GUST_START = 38;
+const GUST_END = 43;
+
+function erfApprox(x) {
+  const s = x < 0 ? -1 : 1;
+  const ax = Math.abs(x);
+  const t = 1 / (1 + 0.3275911 * ax);
+  const y = 1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-ax * ax);
+  return s * y;
+}
+
+const normCdf = (z) => 0.5 * (1 + erfApprox(z / Math.SQRT2));
+
+/**
+ * Live win probability — [CORAL win, draw, VALE win] in percent —
+ * from the score, the clock, the two sides' accumulated xG and the
+ * momentum between them. Each side's scoring rate (its xG so far,
+ * shrunk toward the derby's ordinary 3.2 goals a side so the first
+ * minutes are not madness) is projected over the time left, with the
+ * surging side's rate nudged up; the final goal difference is then
+ * read off a normal curve. At the whistle the answer is the result
+ * itself. Pure arithmetic on the state — every screen that prints
+ * it prints the same number.
+ */
+export function winProbability(state) {
+  if (state.phase === PHASE_FULLTIME) {
+    if (state.score[CORAL] > state.score[VALE]) return [100, 0, 0];
+    if (state.score[CORAL] < state.score[VALE]) return [0, 0, 100];
+    return [0, 100, 0];
+  }
+  const total = state.halfSeconds * 2;
+  const played = (state.half - 1) * state.halfSeconds + Math.min(state.clock, state.halfSeconds);
+  const elapsed = Math.max(0.02, played / total);
+  let remain = Math.max(0, 1 - played / total);
+  if (state.goldenGoal) remain = Math.max(remain, 0.1);
+  const future = [CORAL, VALE].map((team) => {
+    const mom = 1 + ((team === CORAL ? state.momentum : -state.momentum) / 100) * 0.3;
+    const rate = ((state.stats.xg[team] + 1.12) / (elapsed + 0.35)) * mom;
+    return rate * remain;
+  });
+  const mu = state.score[CORAL] - state.score[VALE] + future[CORAL] - future[VALE];
+  const sigma = Math.sqrt(Math.max(0.3, future[CORAL] + future[VALE] + 0.3));
+  const pCoral = 1 - normCdf((0.5 - mu) / sigma);
+  const pVale = normCdf((-0.5 - mu) / sigma);
+  const c = Math.round(pCoral * 100);
+  const v = Math.round(pVale * 100);
+  return [c, Math.max(0, 100 - c - v), v];
+}
+
 export const PHASE_TITLE = 'title';
 export const PHASE_KICKOFF = 'kickoff';
 export const PHASE_PLAY = 'play';
@@ -205,102 +301,6 @@ export function matchMinute(state) {
 
 function clampMomentum(v) {
   return Math.max(-100, Math.min(100, v));
-}
-
-/**
- * MONSOON GUST — the storm over Monsoon Park, on a fixed weather
- * clock. Every 44 seconds the wind gathers: three seconds of warning
- * (the gauge in the chrome shows the arrow and the countdown), then a
- * five-second gust that genuinely bends a free ball, then calm again.
- * A cycle's direction and peak strength are dealt by a fixed hash of
- * the cycle number, so the weather is a pure function of the world's
- * own clock — the same second of the same match always brings the
- * same wind, and a staged frame's rain slants the same way on every
- * render. One sentence for the title screen: monsoon gusts bend the
- * ball — ride the arrow, or fight it.
- */
-const GUST_PERIOD = 44;
-const GUST_WARN_AT = 35;
-const GUST_START = 38;
-const GUST_END = 43;
-
-function gustHash(n) {
-  const s = Math.sin(n * 127.1 + 311.7) * 43758.5453;
-  return s - Math.floor(s);
-}
-
-export function gustAt(time) {
-  const cycle = Math.floor(time / GUST_PERIOD);
-  const t = time - cycle * GUST_PERIOD;
-  const h1 = gustHash(cycle);
-  const h2 = gustHash(cycle + 977);
-  const peak = 140 + h1 * 100; // peak lateral push, px/s^2
-  const rawX = (h1 - 0.5) * 0.9;
-  const rawY = h2 < 0.5 ? -1 : 1; // the storm blows across the pitch
-  const len = Math.hypot(rawX, rawY) || 1;
-  const dirX = rawX / len;
-  const dirY = rawY / len;
-  let strength = 0;
-  if (t >= GUST_START && t < GUST_END) {
-    strength = peak * Math.sin((Math.PI * (t - GUST_START)) / (GUST_END - GUST_START));
-  }
-  return {
-    x: dirX * strength,
-    y: dirY * strength,
-    strength,
-    peak,
-    dirX,
-    dirY,
-    active: strength > 6,
-    incoming: t >= GUST_WARN_AT && t < GUST_START ? GUST_START - t : 0,
-    untilNext: t < GUST_START ? GUST_START - t : GUST_PERIOD - t + GUST_START,
-  };
-}
-
-function erfApprox(x) {
-  const s = x < 0 ? -1 : 1;
-  const ax = Math.abs(x);
-  const t = 1 / (1 + 0.3275911 * ax);
-  const y = 1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-ax * ax);
-  return s * y;
-}
-
-const normCdf = (z) => 0.5 * (1 + erfApprox(z / Math.SQRT2));
-
-/**
- * Live win probability — [CORAL win, draw, VALE win] in percent —
- * from the score, the clock, the two sides' accumulated xG and the
- * momentum between them. Each side's scoring rate (its xG so far,
- * shrunk toward the derby's ordinary 3.2 goals a side so the first
- * minutes are not madness) is projected over the time left, with the
- * surging side's rate nudged up; the final goal difference is then
- * read off a normal curve. At the whistle the answer is the result
- * itself. Pure arithmetic on the state — every screen that prints
- * it prints the same number.
- */
-export function winProbability(state) {
-  if (state.phase === PHASE_FULLTIME) {
-    if (state.score[CORAL] > state.score[VALE]) return [100, 0, 0];
-    if (state.score[CORAL] < state.score[VALE]) return [0, 0, 100];
-    return [0, 100, 0];
-  }
-  const total = state.halfSeconds * 2;
-  const played = (state.half - 1) * state.halfSeconds + Math.min(state.clock, state.halfSeconds);
-  const elapsed = Math.max(0.02, played / total);
-  let remain = Math.max(0, 1 - played / total);
-  if (state.goldenGoal) remain = Math.max(remain, 0.1);
-  const future = [CORAL, VALE].map((team) => {
-    const mom = 1 + ((team === CORAL ? state.momentum : -state.momentum) / 100) * 0.3;
-    const rate = ((state.stats.xg[team] + 1.12) / (elapsed + 0.35)) * mom;
-    return rate * remain;
-  });
-  const mu = state.score[CORAL] - state.score[VALE] + future[CORAL] - future[VALE];
-  const sigma = Math.sqrt(Math.max(0.3, future[CORAL] + future[VALE] + 0.3));
-  const pCoral = 1 - normCdf((0.5 - mu) / sigma);
-  const pVale = normCdf((-0.5 - mu) / sigma);
-  const c = Math.round(pCoral * 100);
-  const v = Math.round(pVale * 100);
-  return [c, Math.max(0, 100 - c - v), v];
 }
 
 function spawnConfetti(state, goalSideX) {
