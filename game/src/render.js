@@ -58,7 +58,7 @@ function appearanceFor(p) {
  * sheen under a man's feet reads as a top-down marker disc, so the wet
  * is told in little glints at the margins instead.
  */
-const PUDDLES = [[196, 430, 30], [640, 84, 24], [868, 470, 32], [300, 128, 18], [742, 420, 20]]
+const PUDDLES = [[196, 430, 42], [640, 84, 34], [868, 470, 46], [300, 128, 27], [742, 420, 30], [512, 300, 24], [392, 486, 26]]
   .map(([lx, ly, w]) => ({ x: PITCH.x + lx, y: PITCH.y + ly, rx: w, ry: w * 0.3 }));
 
 /** Screen layout: the fixed furniture of the broadcast frame. */
@@ -254,13 +254,24 @@ function paintBackdrop(state) {
   c.height = VIEW.height;
   const g = c.getContext('2d');
 
-  // Surround: deep monsoon navy, lit at the corners by the floodlights.
+  // Surround: deep monsoon navy under a storm-dusk sky, lit at the
+  // corners by the floodlights. The top of the frame carries the
+  // dusk: a bruised violet band and a last seam of amber along the
+  // horizon behind the stand, so the ground reads as an evening
+  // under weather, not a room.
   const base = g.createLinearGradient(0, 0, 0, VIEW.height);
-  base.addColorStop(0, '#182238');
+  base.addColorStop(0, '#241736');
+  base.addColorStop(0.35, '#161d33');
   base.addColorStop(0.5, '#101828');
-  base.addColorStop(1, '#0a0f1c');
+  base.addColorStop(1, '#070b16');
   g.fillStyle = base;
   g.fillRect(0, 0, VIEW.width, VIEW.height);
+  const horizon = g.createLinearGradient(0, 0, VIEW.width, 0);
+  horizon.addColorStop(0, 'rgba(255, 150, 70, 0)');
+  horizon.addColorStop(0.5, 'rgba(255, 166, 84, 0.20)');
+  horizon.addColorStop(1, 'rgba(255, 150, 70, 0)');
+  g.fillStyle = horizon;
+  g.fillRect(0, 54, VIEW.width, 12);
   for (const [gx, gy] of [[118, 190], [1162, 190], [88, 650], [1192, 650]]) {
     const glow = g.createRadialGradient(gx, gy, 6, gx, gy, 190);
     glow.addColorStop(0, 'rgba(255, 226, 160, 0.13)');
@@ -299,6 +310,12 @@ function paintBackdrop(state) {
   // in the club's colours — and the dugout's name standing between them.
   const benchSkins = ['#8a5a34', '#c98d5f', '#6e4525', '#a06a3c'];
   for (const [rect, team] of [[L.dugoutL, CORAL], [L.dugoutR, VALE]]) {
+    // The bench's own ground shadow first: the strip stands in a
+    // shallow pool of shade, which seats it in the space instead of
+    // pasting it on the surround.
+    g.fillStyle = 'rgba(0, 0, 0, 0.38)';
+    rr(g, rect.x + 3, rect.y + 4, rect.w, rect.h, 6);
+    g.fill();
     g.fillStyle = '#131f38';
     rr(g, rect.x, rect.y, rect.w, rect.h, 6);
     g.fill();
@@ -406,20 +423,43 @@ function paintBackdrop(state) {
   for (const [fx, fy, pr] of [[0.24, 0.30, 250], [0.76, 0.30, 250], [0.50, 0.70, 270]]) {
     const pc = gp(PITCH.x + PITCH.width * fx, PITCH.y + PITCH.height * fy);
     const pool = g.createRadialGradient(pc.x, pc.y, 10, pc.x, pc.y, pr);
-    pool.addColorStop(0, 'rgba(255, 246, 205, 0.14)');
+    pool.addColorStop(0, 'rgba(255, 246, 205, 0.22)');
     pool.addColorStop(1, 'rgba(255, 246, 205, 0)');
     g.fillStyle = pool;
     g.fillRect(pc.x - pr, pc.y - pr, pr * 2, pr * 2);
+    // The wet mirror of the pool: on soaked grass the light does not
+    // stop at the pool — it smears toward the viewer in a pale streak,
+    // the reflection a puddled pitch throws back at the lamps.
+    const streak = g.createLinearGradient(0, pc.y - 8, 0, pc.y + pr * 0.85);
+    streak.addColorStop(0, 'rgba(230, 240, 255, 0.13)');
+    streak.addColorStop(1, 'rgba(230, 240, 255, 0)');
+    g.fillStyle = streak;
+    g.beginPath();
+    g.ellipse(pc.x, pc.y + pr * 0.36, pr * 0.16, pr * 0.5, 0, 0, Math.PI * 2);
+    g.fill();
   }
+  // Depth shade: the far side of the ground falls off into the
+  // stand's shadow and the near corners darken, so the plane sits in
+  // a bowl of air instead of floating flat under the lamps.
+  const depthShade = g.createLinearGradient(0, R.y, 0, R.y + R.h * 0.34);
+  depthShade.addColorStop(0, 'rgba(5, 8, 20, 0.22)');
+  depthShade.addColorStop(1, 'rgba(5, 8, 20, 0)');
+  g.fillStyle = depthShade;
+  g.fillRect(R.x - 60, R.y, R.w + 120, R.h * 0.34);
   g.restore();
-  // Puddle glints: small pale ellipses that catch the floodlights.
+  // Puddle glints: pale standing water that catches the floodlights
+  // and throws a hard little mirror back — the wettest tell on the
+  // grass, drawn bright enough to survive the contact sheet.
   for (const p of PUDDLES) {
     const s = project(p.x, p.y);
-    g.fillStyle = 'rgba(190, 220, 245, 0.11)';
+    g.fillStyle = 'rgba(168, 205, 240, 0.24)';
     g.beginPath();
     g.ellipse(s.x, s.y, p.rx, p.ry * 0.85, 0, 0, Math.PI * 2);
     g.fill();
-    g.fillStyle = 'rgba(255, 255, 255, 0.12)';
+    g.strokeStyle = 'rgba(220, 238, 255, 0.20)';
+    g.lineWidth = 1;
+    g.stroke();
+    g.fillStyle = 'rgba(255, 255, 255, 0.22)';
     g.beginPath();
     g.ellipse(s.x - p.rx * 0.3, s.y - p.ry * 0.25, p.rx * 0.36, p.ry * 0.28, 0, 0, Math.PI * 2);
     g.fill();
@@ -583,8 +623,27 @@ function drawCrowd(ctx, state) {
   ctx.fillRect(L.crowd.x, L.crowd.y, L.crowd.w, L.crowd.h);
   ctx.fillStyle = 'rgba(255, 214, 150, 0.07)';
   ctx.fillRect(L.crowd.x, L.crowd.y, L.crowd.w, 8);
-  ctx.fillStyle = 'rgba(0, 0, 0, 0.28)';
-  for (const ty of [80, 100, 120]) ctx.fillRect(L.crowd.x, ty, L.crowd.w, 3);
+  // Each terrace now has a FACE, not just a line: a lit lip at the
+  // top of the step and a wall of shade falling below it, deepening
+  // as the steps climb away — the stand reads as stacked concrete
+  // with air between the levels, not a printed strip.
+  for (const ty of [80, 100, 120]) {
+    const face = ctx.createLinearGradient(0, ty - 7, 0, ty + 4);
+    face.addColorStop(0, 'rgba(255, 220, 170, 0.10)');
+    face.addColorStop(0.35, 'rgba(0, 0, 0, 0.10)');
+    face.addColorStop(1, 'rgba(0, 0, 0, 0.52)');
+    ctx.fillStyle = face;
+    ctx.fillRect(L.crowd.x, ty - 7, L.crowd.w, 11);
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
+    ctx.fillRect(L.crowd.x, ty, L.crowd.w, 3);
+  }
+  // The stand's foot throws a band of shade over the boards below
+  // it, and the whole structure vignettes toward its ends.
+  const footShade = ctx.createLinearGradient(0, L.crowd.y + L.crowd.h - 10, 0, L.crowd.y + L.crowd.h);
+  footShade.addColorStop(0, 'rgba(0, 0, 0, 0)');
+  footShade.addColorStop(1, 'rgba(0, 0, 0, 0.45)');
+  ctx.fillStyle = footShade;
+  ctx.fillRect(L.crowd.x, L.crowd.y + L.crowd.h - 10, L.crowd.w, 10);
   ctx.fillStyle = 'rgba(176, 124, 30, 0.6)';
   ctx.fillRect(L.crowd.x, L.crowd.y + L.crowd.h - 3, L.crowd.w, 3);
   const surge = state.phase === PHASE_GOAL ? 5.2 : 0;
@@ -672,10 +731,17 @@ function drawGoals(ctx, state) {
       const by = backTop.y + (backBot.y - backTop.y) * s;
       return { x: fx + (bx - fx) * t, y: fy + (by - fy) * t };
     };
-    // A soft shadow where the goal stands on the surround.
-    ctx.fillStyle = 'rgba(0, 0, 0, 0.25)';
+    // A soft shadow where the goal stands on the surround, and a
+    // longer cast shadow reaching onto the grass toward the pitch —
+    // the cage occupies space, and the light throws it across the
+    // ground like everything else that stands in this ground.
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.42)';
     ctx.beginPath();
     ctx.ellipse((postBot.x + backBot.x) / 2, postBot.y + 7, depth * 0.72, 5, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(4, 10, 6, 0.20)';
+    ctx.beginPath();
+    ctx.ellipse((postBot.x + backBot.x) / 2 - out * depth * 0.55, postBot.y + 4, depth * 1.15, 8, 0, 0, Math.PI * 2);
     ctx.fill();
     // The panel: dark greenish shade first — net over shadow.
     ctx.fillStyle = 'rgba(7, 24, 15, 0.42)';
@@ -2284,6 +2350,36 @@ function drawTactics(ctx, state) {
   centred(ctx, 'RESUME MATCH  [ TAB ]', L.resume.x + L.resume.w / 2, L.resume.y + 33);
 }
 
+/**
+ * The rain itself, drawn live over the ground and the men: two
+ * sheets of slanted streaks falling at different speeds, every drop
+ * placed by a fixed arithmetic off its index and the world's own
+ * clock — so a staged frame's rain is the same rain every render,
+ * and at contact-sheet size the whole scene still reads, instantly,
+ * as a match being played through weather. This is the monsoon's
+ * signature; without it the wet grass is only a rumour.
+ */
+function drawRain(ctx, state) {
+  ctx.save();
+  ctx.lineCap = 'round';
+  for (const layer of [
+    { n: 130, alpha: 0.20, width: 1.1, speed: 640, len: 11 },
+    { n: 70, alpha: 0.30, width: 1.5, speed: 880, len: 15 },
+  ]) {
+    ctx.strokeStyle = `rgba(196, 220, 244, ${layer.alpha})`;
+    ctx.lineWidth = layer.width;
+    ctx.beginPath();
+    for (let i = 0; i < layer.n; i += 1) {
+      const rx = ((i * 173.31 + layer.speed * 0.37) % 1340) - 30;
+      const ry = 60 + ((i * 97.73 + state.time * layer.speed) % 648);
+      ctx.moveTo(rx, ry);
+      ctx.lineTo(rx - 6, ry + layer.len + (i % 3) * 2);
+    }
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
 /** The match scene: ground, crowd, nets, flags, lane, men, ball, chrome. */
 function drawScene(ctx, backdrop, state) {
   ctx.drawImage(backdrop, 0, 0);
@@ -2300,6 +2396,7 @@ function drawScene(ctx, backdrop, state) {
   for (const p of figures) drawPlayer(ctx, state, p);
   drawBallTrail(ctx, state);
   drawBall(ctx, state);
+  drawRain(ctx, state);
   drawConfetti(ctx, state);
   drawShotCallout(ctx, state);
   drawChargeBar(ctx, state);
