@@ -77,7 +77,7 @@ export function executeShoot(state, player, tx, ty, power, rng) {
   player.kickTimer = 0.35;
   // The strike is in flight, and it is marked as one: the world may
   // credit it with a shot on target exactly once (see world.js).
-  state.ball.shot = { team: player.team, counted: false };
+  state.ball.shot = { team: player.team, counted: false, bent: 0 };
   // Its xG, from the shooter's own feet: how far the goal is, and how
   // wide the mouth looms from there.
   const gx = goalX(player.team, state);

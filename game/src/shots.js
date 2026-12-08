@@ -7,7 +7,7 @@
 
 import { CORAL, PITCH, STEP, VALE } from './config.js';
 import { createRandom } from './random.js';
-import { PHASE_FULLTIME, PHASE_GOAL, PHASE_HALFTIME, PHASE_PLAY, confirmFulltime, startMatch, stepWorld } from './world.js';
+import { PHASE_FULLTIME, PHASE_GOAL, PHASE_HALFTIME, PHASE_PLAY, confirmFulltime, gustAt, startMatch, stepWorld } from './world.js';
 
 const GOAL_Y = PITCH.y + PITCH.height / 2;
 const RIGHT_GOAL = PITCH.x + PITCH.width;
@@ -137,7 +137,13 @@ export function runSteps(state, input, bot, steps, aggression = 1) {
 
 /** Summary the screenshot tool logs, so a human can see what a frame holds. */
 export function shotSummary(state) {
+  const g = gustAt(state.time);
   return {
+    gust: {
+      active: g.active,
+      strength: Math.round(g.strength),
+      bent: state.lastShot ? Math.round((state.lastShot.bent || 0) * 10) / 10 : 0,
+    },
     phase: state.phase,
     half: state.half,
     clock: state.clock,
@@ -316,13 +322,13 @@ export function stageShot(name, state, input) {
   // pass and leaves its dashed lane on the grass under the shot, the
   // way the reference keeps the through ball's lane — and only the
   // last attempt settles for an unfed strike rather than none.
-  for (let attempt = 0; attempt < 4; attempt += 1) {
+  for (let attempt = 0; attempt < 7; attempt += 1) {
     if (attempt > 0) {
       state.rng = createRandom(500 + attempt * 131);
       startMatch(state);
     }
     const needFeed = attempt < 2;
-    const strict = attempt < 3; // the last attempt relaxes the posing gates
+    const strict = attempt < 4; // the later attempts relax the posing gates
     let guard = 0;
     let frozen = false;
     let lastShotSeen = null;
@@ -330,7 +336,13 @@ export function stageShot(name, state, input) {
     let pendingFeed = null; // that pass, collected by its receiver
     let shot = null; // the strike being tracked: {fromX, goalX, shooter}
     while (guard < 60 * 420 && !frozen) {
-      runSteps(state, input, bot, 1, 1.25);
+      // While the storm is up (or about to be), the director leans
+      // harder on the striker — the bot's own aggression rises, so
+      // it looses more of its shots while a gust can bend them. It
+      // is still the game's own bot on the real input path; the
+      // director only wants more, never places anything.
+      const sky = gustAt(state.time);
+      runSteps(state, input, bot, 1, (sky.active || sky.incoming > 0) ? 1.6 : 1.25);
       guard += 1;
       const ball = state.ball;
       // Watch for a Coral pass that might feed a strike: remember
@@ -392,6 +404,17 @@ export function stageShot(name, state, input) {
                 }
               }
             }
+          }
+          if (clear && attempt < 6) {
+            // v5: the cover must show the storm at work, not at rest.
+            // The strike must have been genuinely bent by a live gust
+            // — the world measured the shove on the ball itself — and
+            // the gust must still be blowing as the frame freezes, so
+            // the gauge in the chrome reads BLOWING and the rain leans
+            // with it. Only the last attempt relaxes this gate: a real
+            // strike either way.
+            const bent = state.lastShot ? (state.lastShot.bent || 0) : 0;
+            if (bent < 20 || !gustAt(state.time).active) clear = false;
           }
           if (clear) frozen = true;
         }

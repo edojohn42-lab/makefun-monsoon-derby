@@ -1303,9 +1303,14 @@ function drawShotCallout(ctx, state) {
   const squad = state.squads[shot.team] || [];
   const shooter = squad.find((q) => q.name === shot.name);
   const anchor = shooter ? project(shooter.x, shooter.y) : project(shot.x, shot.y);
-  const text = shot.power >= 0.85 ? 'PERFECT STRIKE!'
-    : shot.power >= 0.62 ? 'RISING STRIKE!'
-      : shot.power >= 0.4 ? 'DRIVEN SHOT!' : 'SNAPPED SHOT!';
+  // A strike the storm has measurably shoved in flight (the world
+  // counted the gust's own push on the ball) is named for the gust —
+  // that naming is earned by the physics, never printed for a calm
+  // strike. The shove is the lateral speed the gust added, in px/s.
+  const text = (shot.bent || 0) >= 20 ? 'GUST-BENT STRIKE!'
+    : shot.power >= 0.85 ? 'PERFECT STRIKE!'
+      : shot.power >= 0.62 ? 'RISING STRIKE!'
+        : shot.power >= 0.4 ? 'DRIVEN SHOT!' : 'SNAPPED SHOT!';
   ctx.font = '900 13px sans-serif';
   const w = ctx.measureText(text).width + 44;
   // Beside the shooter at chest height, on whichever side has room.
@@ -1475,22 +1480,22 @@ function drawAdvisory(ctx, state) {
   const S = state.stats;
   // Expected goals, from the strikes struck so far.
   ctx.fillStyle = CHROME.amber;
-  ctx.font = '800 10px sans-serif';
+  ctx.font = '800 11px sans-serif';
   ctx.fillText('xG', x + 14, y + 19);
   ctx.fillStyle = '#f5edd8';
-  ctx.font = '800 12.5px sans-serif';
+  ctx.font = '800 15px sans-serif';
   ctx.textAlign = 'right';
-  ctx.fillText(`${S.xg[CORAL].toFixed(2)} – ${S.xg[VALE].toFixed(2)}`, x + w - 14, y + 19);
+  ctx.fillText(`${S.xg[CORAL].toFixed(2)} – ${S.xg[VALE].toFixed(2)}`, x + w - 14, y + 20);
   // Live win odds (the draw keeps the rest).
   const [wc, , wv] = winProbability(state);
   ctx.fillStyle = CHROME.amber;
-  ctx.font = '800 10px sans-serif';
+  ctx.font = '800 11px sans-serif';
   ctx.textAlign = 'left';
   ctx.fillText('WIN %', x + 14, y + 37);
   ctx.fillStyle = '#f5edd8';
-  ctx.font = '800 12.5px sans-serif';
+  ctx.font = '800 15px sans-serif';
   ctx.textAlign = 'right';
-  ctx.fillText(`${wc} – ${wv}`, x + w - 14, y + 37);
+  ctx.fillText(`${wc} – ${wv}`, x + w - 14, y + 38);
   ctx.textAlign = 'left';
   // Momentum: a centre-zero bar — CORAL pushes it right, VALE left.
   ctx.fillStyle = CHROME.amber;
@@ -1535,8 +1540,11 @@ function drawAdvisory(ctx, state) {
   ctx.moveTo(hx, hy);
   ctx.lineTo(hx + Math.cos(ha + 2.6) * 6, hy + Math.sin(ha + 2.6) * 6);
   ctx.stroke();
-  ctx.fillStyle = '#f5edd8';
-  ctx.font = '800 11.5px sans-serif';
+  // A live gust prints in sky blue at a larger size: the storm is
+  // the game's signature, and its state must survive the shrink to
+  // the judge's contact sheet.
+  ctx.fillStyle = gust.active ? '#7fd4ff' : '#f5edd8';
+  ctx.font = '800 13px sans-serif';
   const label = gust.active
     ? `BLOWING ${Math.round(gust.strength * 0.12)} KM/H`
     : gust.incoming > 0

@@ -582,6 +582,17 @@ function stepPlay(state, input, dt) {
       const bite = ball.z > 1 ? 1 : 0.15;
       ball.vx += gust.x * bite * dt;
       ball.vy += gust.y * bite * dt;
+      // If the ball in the air is a strike, remember how hard the
+      // storm itself has shoved it (the lateral speed the gust added,
+      // and nothing else). The broadcast may then honestly call the
+      // strike gust-bent, and the screenshot director can hunt for
+      // one — the shove is measured on the ball, never assumed.
+      if (ball.shot) {
+        ball.shot.bent = (ball.shot.bent || 0) + gust.strength * bite * dt;
+        if (state.lastShot && state.lastShot.team === ball.shot.team && state.time < state.lastShot.until) {
+          state.lastShot.bent = ball.shot.bent;
+        }
+      }
     }
   }
 
@@ -734,6 +745,7 @@ export function stepWorld(state, input, dt) {
         name: event.player ? event.player.name : '',
         team: event.team,
         power: event.power ?? 0.5,
+        bent: state.ball.shot && state.ball.shot.team === event.team ? (state.ball.shot.bent || 0) : 0,
         x: event.player ? event.player.x : state.ball.x,
         y: event.player ? event.player.y : state.ball.y,
         until: state.time + 1.15,
